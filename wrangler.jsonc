@@ -1,8 +1,12 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "castle-valley",
+  "name": "briarhold",
   "compatibility_date": "2026-10-16",
-  // A static site: there is no Worker code, only the files vite builds.
-  "assets": { "directory": "./dist" },
+  // A static site: there is no Worker code, only the files Vite builds.
+  "assets": {
+    "directory": "./dist",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page"
+  },
   "workers_dev": true
 }

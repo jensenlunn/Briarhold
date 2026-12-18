@@ -1,146 +1,105 @@
-# castle-valley
+# Briarhold (荆棘堡)
 
-Playable three.js recreation of a pixel-art clip (forest path, village, castle), with goblins and trolls to fight.
-Vite + TypeScript, no framework.
+Playable 3D oil-painted first-person dark-fantasy adventure (forest path, village, crag-top castle, roaming goblins and trolls).
+Vite + TypeScript + Three.js (WebGL2 / GLSL3), no UI framework.
 
-Run `pnpm typecheck` after every change. `pnpm dev` starts Vite.
+Run `pnpm typecheck` after every change. `pnpm dev` starts Vite; `pnpm preview` serves the production build locally.
 
-The game is a static site on Cloudflare Workers (`wrangler.jsonc`, no Worker code). `pnpm run deploy` puts it on
-the workers.dev preview, `pnpm run deploy:prod` on https://omw-game.kimaki.dev. Deploy the preview first and open it.
+The game deploys as a static asset site on Cloudflare Workers (`wrangler.jsonc`, `workers_dev: true`, no Worker code) with cache and security headers in `public/_headers`. `vite.config.ts` targets `es2022` and splits `three` into its own manual chunk. Deploy with `pnpm deploy` (runs `pnpm build && wrangler deploy`).
 
-## architecture
+## Architecture
 
 ```
-src/main.ts ───────▶ renderer, input, player step (walk, jump, health), game loop, debug hook
+src/main.ts ───────▶ WebGL2 renderer, finish pass, input (desktop + mobile auto-sprint),
+   │                 pause/mute/reticle HUD, player step (walk, sprint, jump, health),
+   │                 game loop, dev-only window.game debug hook
    │
-   ├──▶ src/world.ts ───── buildWorld(): one static scene, built once at load (about 2.5 million dabs)
-   │       groundHeight(x, z) ◀── axis slope table + valley funnel + far hills   (also moves the player)
+   ├──▶ src/world.ts ───── buildWorld(): one static scene, built once at load (~2.5M dabs)
+   │       groundHeight(x, z) ◀── axis slope table + valley funnel + far hills
    │       buildZones() ─────────▶ zone map read while painting: r path, g lit ground, b forest shade
-   │       buildGround() ────────▶ under mesh + strokes, finer near the paths (GROUND_BANDS), grass tufts
+   │       buildGround() ────────▶ under mesh + strokes, finer near paths (GROUND_BANDS), grass tufts
+   │       spatial collider grid ─▶ cell-indexed static obstacle lookup for fast pushOut()
    │       layout tables (trees, bushes, houses, castle, peaks) ──▶ painters in things.ts
    │       sky, mist banks, cloud veil: dabs placed directly
    │
-   ├──▶ src/things.ts ──── painters for kinds of things, each lays underpainting + strokes on a Canvas:
+   ├──▶ src/things.ts ──── painters for world objects, each lays underpainting + strokes on a Canvas:
    │                       paintSolid (walls, roofs, rock), paintCrown (leaves), paintTrunk, paintFir, paintTuft
    │
-   ├──▶ src/paint.ts ───── RAMPS palette, Dabs (instanced cards + the one dab shader), Under, noise helpers
-   │       └──▶ src/brush.ts ── the brush sheet: eight marks made in code
+   ├──▶ src/paint.ts ───── RAMPS palette, Dabs (instanced cards + GLSL3 dab shader),
+   │       │               Under (GLSL3 underpainting shader), bakeShade, noise & wind helpers
+   │       └──▶ src/brush.ts ── procedural brush sheet: eight bristle marks generated in code
    │
-   ├──▶ src/mobs.ts ────── buildMobs(): goblins and trolls in camps (CAMPS). update() ──▶ think (stance: roam,
-   │                       chase, windup, recover, reel, dead) ──▶ move ──▶ pose. strike(): the sword lands
+   ├──▶ src/mobs.ts ────── buildMobs(): goblins and trolls in camps (CAMPS). update() ──▶ think
+   │                       (stance: roam, chase, windup, recover, reel, dead) ──▶ move ──▶ pose.
+   │                       strike(): resolves player sword hits
    │
-   ├──▶ src/audio.ts ───── buildAudio(): samples from public/audio through the Web Audio API, wind and torch
-   │                       loops, the song. play({ sound, at }) is quieter with distance and panned
+   ├──▶ src/audio.ts ───── buildAudio(): Web Audio API sampler for public/audio, wind & torch loops,
+   │                       ambient music, mute state, distance attenuation & stereo panning
    │
-   └──▶ src/viewmodel.ts ─ hands as pixel sprites (torch, sword), flame wobble, sparks, hearts: own scene with
-                           an orthographic camera in reference pixels, drawn after the world
+   └──▶ src/viewmodel.ts ─ hands as pixel sprites (torch, sword), flame wobble, sparks, hearts:
+                           dedicated orthographic overlay scene drawn after the finish pass
 ```
 
 One frame (`advance` in `main.ts`):
 
 ```
-step(dt) ──▶ mobs.update() ──▶ hearts their blows take ──▶ hurt()      (not within GRACE_SECONDS of the last blow)
-         ──▶ hands.update() ─▶ struck: the blade lands ──▶ mobs.strike() ──▶ flash, knock back, flecks, death
-         ──▶ MobEvent[] from both ──▶ audio.play()        (MOB_SOUNDS maps what a creature did to a sound)
+step(dt) ──▶ mobs.update() ──▶ damage taken ──▶ hurt()        (respects GRACE_SECONDS invulnerability)
+         ──▶ hands.update() ─▶ struck: blade lands ──▶ mobs.strike() ──▶ flash, knockback, flecks, death
+         ──▶ MobEvent[] from both ──▶ audio.play()            (MOB_SOUNDS maps actions to sounds)
          ──▶ render()
 ```
 
-The painter follows https://patch.gg/blendi/oil-paint (source: `~/Documents/GitHub/oil-paint`). Read its
-`src/oilpaint/dabs.js`, `src/night/kit.js`, `src/world/forest.js` and `src/night/pines.js` before changing a painter.
+### Rendering & World Rules
 
-- **Everything visible is a dab or an under mesh.** No lights. The look must stay pinned to the world: never add
-  an effect that makes the look on screen (pixel grids, blurs, outlines). The finish only grades, antialiases and firms edges.
-- **The finish** (`main.ts`) is the one pass over the picture. The world is drawn into a render target (4 samples)
-  and finished pixel by pixel: antialiasing (FXAA that reaches 2 pixels, a longer reach smears small strokes), a
-  sharpening that never passes the lightest or darkest neighbour (`sharpened`), the grade (shade toward violet,
-  light toward warm, a lift in the darks), then the
-  weave of the canvas, a rolloff of the brightest paint, and varnish. The palette is saturated on purpose and
-  the grade holds it together. The hands are drawn after it, unfinished.
-- **The picture is drawn at the screen's own pixels** (up to 2400 on the short side): stretched, far things turn
-  soft. `keepPace` gives up pixels a step at a time when most frames are slow. Stroke sizes do not depend on it.
-- **Dabs** are instanced cards that show one mark of the brush sheet. `face` dabs turn to the eye and run along
-  `dir` on the canvas. `lie` dabs lie on a surface and are stood up when seen edge on. Edges are cut with
-  alpha to coverage, so the render target needs its samples. A mark's edge is one pixel wide on screen
-  (`fwidth`), and the raking light fades out at the rim: wide soft edges and rim highlights shimmer in motion.
-- **Colours are baked** when the world is built. The shader breaks each colour a little (`jitter`), streaks a
-  lighter one into it, and rakes a light across the paint (`uImpasto`).
-- **Sun and shade** (`bakeShade` in `paint.ts`): the depth of the valley's under meshes is drawn once from the
-  sun. Each dab asks it for its own spot and takes sun or shade whole, so a shadow's edge is a ragged line of
-  whole dabs. Meshes that should cast shade need `layers.enable(CASTER_LAYER)`.
-- **Mist** is by true distance from the eye, per dab (`hazed`). Never bake haze into colours.
-- **The `far` canvas** (castle, crag, mountains, mist banks, cloud veil) takes no shade and no mist: those things
-  are painted in their own airy colours.
-- **The wind is strong** (`WIND` in `paint.ts`, `uWind`): gusts cross the valley in bands (`gustAt`). A dab is
-  pushed downwind by its kind's `gust` and flutters by its `sway`, times its own `bend` (0 for bark, more at the
-  top of a fir). Grass bends from its foot. Shade is asked where a dab is pinned, not where the wind has it.
-  `buildFlyingLeaves` is a box of torn-off leaves round the eye. The sky turns with the wind (`SKY_TURN` in
-  `main.ts`), so `skyAt` mixes its seam behind the start (`SKY_SEAM`).
-- **Lying strokes get a depth step** (`uDepthStep` in the dab shader): each is moved toward the eye by its own
-  small amount of clip depth, so strokes that overlap on one surface never fight for depth far away. Do not turn
-  `depthWrite` off for things in the valley: they must hide each other.
-- **Far strokes are `layered`** (`far` and `sky` in `KINDS`): they leave no depth and are laid far to near, in the
-  order they are pushed. A depth is too coarse out there: with one each, overlapping strokes change places
-  whenever the eye moves and the picture flickers. Push new far things in far to near order.
-- **A mark fills about half of its card.** Solid things are covered several times over (`cover` in `SolidStyle`).
-  A crown hides its under blob with lobes of leaves and two dark dabs behind each lobe.
-- **Dabs are kept in a few meshes by how they behave** (`KINDS` in `world.ts`): least and largest size on
-  screen in reference pixels (270 on the short side), sway, broken colour, shade and mist.
-- **Far dabs:** each dab has a fixed rank. Past the distance where it would be smaller than its least size, only
-  the low ranks stay and grow. The vertex shader uses true distance, so turning the head changes nothing.
-  A stroke that is small on screen is plain (`uFine`): less broken colour, no streak or thickness, and the plain
-  mark of the brush sheet (its alpha channel: the same touch as one clean shape, no bristle gaps or dry end).
-  Detail inside a stroke a few pixels wide is noise, and far things then read as a mix of colours.
-- **How fine a thing is painted** depends on how near the player can come (`reachOf` in `world.ts`).
-- **Under meshes** take the light from face normals. Custom geometry must be wound outward.
-- **Colours** never go through `THREE.Color`. `hex()` keeps raw sRGB and the renderer converts nothing.
-- **Layout** is in world units (metres). The player starts at `z = 14` and looks toward `-Z`. Tables of paths,
-  meadows, houses, towers and peaks sit next to the code that uses them in `world.ts`.
-- **Creatures** (`mobs.ts`) are the only things that move through the world. A kind's five parts (body, arms,
-  legs) are painted once with `paintSolid` round their joints; every creature of the kind shares those
-  geometries and has its own pair of materials (`uFlash` flares it when it is struck). The dab shader turns
-  strokes and normals with `modelMatrix`. Paint a moving thing with a light that does not depend on where it
-  faces (`lightOf: fromAbove`): the baked sun would turn with it. Never scale a creature's group: dab sizes
-  are in metres and do not follow the matrix. Build a larger kind instead (`scale` in `KINDS`).
-- **Sound** (`audio.ts`): nothing exists before the player touches the page (`unlock`). Add a sound as a WAV
-  (mono, 22050 Hz, 16-bit) in `public/audio`, a line in its `CREDITS.md` and an entry in `SOUNDS`. Only CC0
-  recordings. Loops must be cut seamless. The game only says what happened (`audio.play`); loudness, takes
-  and pitch are in `audio.ts`. The gusts heard are the gusts seen: `gustAt` in `paint.ts` mirrors the shader.
-- **Game state** is in `player` (`main.ts`) and in each `Mob`. Events between them are return values:
-  `mobs.update()` returns the damage dealt, `hands.update()` returns `struck`. `window.game.mobs.list` shows them.
-- Per-frame work is the player step, the creatures, the sparks and two render calls. `window.game.counts` shows the dab counts.
+The brush-dab technique is adapted from the MIT-licensed [oil-paint](https://patch.gg/blendi/oil-paint) approach:
 
-## hand sprites
+- **Everything visible is a dab or an under mesh.** No Three.js scene lights. The painterly look must stay pinned to 3D world space — never add screen-space painterly filters, pixel grids, blurs, or outlines.
+- **GLSL3 Shaders (`src/paint.ts`):** Both the instanced dab material and underpainting material use `THREE.GLSL3` shaders.
+- **Finish Pass (`src/main.ts`):** The world renders into a 4x MSAA render target and is finished pixel-by-pixel: narrow-reach FXAA (2 px reach so small strokes are not smeared), clamped sharpening (`sharpened`), colour grading (shadows toward violet, highlights toward warm yellow, lifted darks), canvas weave, highlight rolloff, and subtle varnish. Viewmodel hands and hearts are drawn after the finish pass.
+- **Adaptive Resolution:** Drawn at native screen pixels (capped at 2400 on the short side); `keepPace` steps resolution down smoothly when frames run slow. Stroke sizes remain independent of render scale.
+- **Instanced Dabs:** `face` dabs face the camera and align along `dir`; `lie` dabs sit flat on surfaces and stand up when viewed edge-on. Edges use alpha-to-coverage (requiring MSAA) with 1 px screen-space antialiasing (`fwidth`) and rim highlight fadeout to avoid shimmer in motion.
+- **Baked Colours & Lighting:** Base colours are mixed once at world build (`RAMPS` in `src/paint.ts`). The dab shader adds subtle colour jitter, lighter paint streaks, and raking impasto light (`uImpasto`). Colours stay in raw sRGB via `hex()` without `THREE.Color` conversion.
+- **Sun & Shade (`bakeShade` in `paint.ts`):** Sun depth is rendered once from the valley's under meshes. Each dab samples its anchor point and takes sun or shade whole, creating ragged painterly shadow edges. Shadow-casting meshes must enable `CASTER_LAYER`.
+- **Mist & `far` Canvas:** Distance mist (`hazed`) is computed per dab from true camera distance — never bake haze into colours. The `far` canvas (castle, crag, distant peaks, mist banks, cloud veil) skips shade and mist and is drawn `layered` (no depth write) in strict far-to-near push order to prevent z-fighting flicker.
+- **Wind (`WIND` in `paint.ts`, `uWind`):** Gust bands cross the valley (`gustAt`). Dabs displace downwind by kind `gust` and flutter by `sway * bend` (0 for bark, higher on fir tops; grass bends from its base). Shade is always sampled at the dab's un-displaced anchor. `buildFlyingLeaves` spawns drifting leaves around the camera; `SKY_TURN` rotates the sky dome smoothly across `SKY_SEAM`.
+- **Lying Depth Step (`uDepthStep`):** Surface-lying strokes receive a tiny clip-depth offset so overlapping strokes on one surface do not z-fight at distance. Keep `depthWrite` enabled for valley geometry.
+- **Rank-Based Far LOD:** Each dab has a fixed rank. Beyond the distance where it would shrink below its minimum screen size, only lower-ranked dabs remain and grow to cover neighbours without popping. Small screen-space strokes switch to the plain alpha silhouette (`uFine`) to avoid bristle noise.
+- **Spatial Collider Grid (`src/world.ts`):** Static obstacle colliders (trees, rocks, houses, bushes) are indexed in a 2D spatial grid so player and mob `pushOut()` checks query only nearby cells instead of scanning every collider each frame.
+- **Creatures (`src/mobs.ts`):** Each mob kind's 5 body parts (body, arms, legs) are painted once with `paintSolid` using top-down lighting (`lightOf: fromAbove`) so shading stays consistent as they turn. Instances share geometries with per-mob materials (`uFlash` for hit flashes). Never scale a mob group (dab sizes are in metres and ignore group scale); define a larger kind via `scale` in `KINDS`.
 
-The hands are cut from the reference frame, not modelled. One sprite pixel is one reference pixel.
+### HUD, Input & Audio
+
+- **HUD & Controls (`index.html`, `src/main.ts`):** Supports pointer-lock mouse look + `WASD`/Arrows + `Shift` sprint + `Space` jump + click/`F`/`E` swing, `Esc` pause overlay, `M` / button mute toggle, center reticle, and touch controls (left-half virtual stick with outer-ring auto-sprint, right-half drag-look / tap-swing, JUMP button).
+- **Audio (`src/audio.ts`):** Initialized lazily on first user gesture (`unlock`). Sound effects are mono 22050 Hz 16-bit CC0 WAVs in `public/audio/` documented in `public/audio/CREDITS.md` and registered in `SOUNDS`. Loops must be seamless. `gustAt` in `paint.ts` drives live wind volume so heard gusts match visible gusts.
+- **Game State:** Player state lives in `main.ts` and creature state in each `Mob`. Inter-module events are returned directly (`mobs.update()` returns damage dealt; `hands.update()` returns `struck`).
+
+## Hand Sprites
+
+First-person torch and sword sprites are cut from flat magenta (`#FF00FF`) source artwork onto the viewmodel pixel grid:
 
 ```
-reference crop + magenta margin ──▶ image model: keep the hand, flat #FF00FF elsewhere, extend the arm
-   ──▶ assets/torch-source.jpg, assets/sword-source.jpg
-   ──▶ bun scripts/cut-sprite.ts <source> <output.png> <width> <height>   (key, downscale to the pixel grid, 40 colours)
+source art + #FF00FF background (assets/torch-source.jpg, assets/sword-source.jpg)
+   ──▶ npx tsx scripts/cut-sprite.ts <source> <output.png> <width> <height>
    ──▶ public/sprites/torch.png (150 x 312), public/sprites/sword.png (135 x 412)
 ```
 
 ```bash
+npx tsx scripts/cut-sprite.ts assets/torch-source.jpg public/sprites/torch.png 150 312
+npx tsx scripts/cut-sprite.ts assets/sword-source.jpg public/sprites/sword.png 135 412
+# or with Bun:
 bun scripts/cut-sprite.ts assets/torch-source.jpg public/sprites/torch.png 150 312
 bun scripts/cut-sprite.ts assets/sword-source.jpg public/sprites/sword.png 135 412
 ```
 
-Sprite layouts (margins past the screen corner, flame rectangle, sword pivot) are the `TORCH` and `SWORD`
-tables in `src/viewmodel.ts`. Update them when a sprite changes size.
+Sprite placement, flame bounds, and sword pivot coordinates live in `TORCH` and `SWORD` in `src/viewmodel.ts`; update them whenever sprite dimensions change. Walk sway harmonics live in `WALK` (`src/viewmodel.ts`) synchronized to `WALK_CADENCE` (`0.87 s` per two-step cycle in `src/main.ts`).
 
-The hands walk as in the reference clip (`WALK` in `src/viewmodel.ts`): both sway to the same side together and
-each dips at the ends of its swing. The numbers are measured, not tuned: the sprites were laid over every frame
-of the clip (best offset by mean colour difference) and the paths fitted with two harmonics of the walk cycle.
-The clip's camera does not bob: its background only drifts slowly, so all the life of the walk is in the hands.
-`WALK_CADENCE` in `main.ts` is the clip's cycle, 0.87 s for two steps.
+## Dev Debug Hook
 
-## checking the look
-
-`window.game` is a debug hook (`src/main.ts`):
+In development builds (`import.meta.env.DEV`), `src/main.ts` exposes `window.game` for inspection and deterministic frame captures (stripped in production builds):
 
 ```js
-game.snap({ x: 0, z: 14, yaw: 0, pitch: -0.05 }) // place the player, returns a PNG data URL of the frame
-game.manual = true; game.stick.y = -1; game.tick(1 / 24) // step frame by frame while walking forward
+game.snap({ x: 0, z: 14, yaw: 0, pitch: -0.05 }) // place player and return a PNG data URL
+game.manual = true; game.stick.y = -1; game.tick(1 / 24) // step frame-by-frame while walking
+game.counts // inspect dab counts per canvas
+game.mobs.list // inspect active creatures
 ```
-
-Compare `snap` output with frames of the reference video side by side. Keep the palette measured, not guessed.

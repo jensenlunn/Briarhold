@@ -1,13 +1,14 @@
 {
-  "name": "castle-valley",
+  "name": "briarhold",
+  "description": "Briarhold — A playable 3D oil-painted first-person dark-fantasy adventure built with Three.js.",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "preview": "vite preview",
     "typecheck": "tsc",
-    "deploy": "pnpm build && wrangler deploy --env preview",
-    "deploy:prod": "pnpm build && wrangler deploy"
+    "deploy": "pnpm build && wrangler deploy"
   },
   "dependencies": {
     "three": "^0.187.0"

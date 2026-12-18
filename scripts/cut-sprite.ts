@@ -1,6 +1,7 @@
-// Turns a hand picture on a flat magenta background into a pixel-art sprite with transparency.
-// The source is a crop of the reference frame, cleaned by an image model. One sprite pixel is one render pixel.
+// Turns a hand artwork image on a flat magenta (#FF00FF) background into a pixel-art sprite with transparency.
+// One output sprite pixel maps directly to one viewmodel render pixel.
 //
+//   npx tsx scripts/cut-sprite.ts <input> <output.png> <width> <height>
 //   bun scripts/cut-sprite.ts <input> <output.png> <width> <height>
 import sharp from 'sharp'
 
@@ -9,11 +10,17 @@ const OPAQUE_SHARE = 0.5
 
 const [input, output, widthArg, heightArg] = process.argv.slice(2)
 if (!input || !output || !widthArg || !heightArg) {
-  console.error('usage: bun scripts/cut-sprite.ts <input> <output.png> <width> <height>')
+  console.error('usage: npx tsx scripts/cut-sprite.ts <input> <output.png> <width> <height>')
+  console.error('   or: bun scripts/cut-sprite.ts <input> <output.png> <width> <height>')
   process.exit(1)
 }
+
 const width = Number(widthArg)
 const height = Number(heightArg)
+if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
+  console.error(`invalid dimensions: width (${widthArg}) and height (${heightArg}) must be positive integers`)
+  process.exit(1)
+}
 
 /** magenta key, loose enough for JPEG noise and the pink fringe around edges */
 function isBackground(r: number, g: number, b: number) {
