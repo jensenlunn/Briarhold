@@ -42,6 +42,8 @@ const CRAG = { x: -55, z: -900, top: 178 }
 const HOUSE_SCALE = 0.62
 const HEAD_ROOM = 2.2
 
+const yieldFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)))
+
 // ---------- terrain height ----------
 
 const FOREST_EDGE = 0
@@ -186,14 +188,16 @@ function buildZones() {
   const data = image.data
   for (let j = 0; j < ZONE.res; j++) {
     const z = ZONE.minZ + (j + 0.5) / scale
+    const halfW = valleyHalfWidth(-z)
+    const rowOff = j * ZONE.res
     for (let i = 0; i < ZONE.res; i++) {
       const x = ZONE.minX + (i + 0.5) / scale
       const n = fbm(x * 0.03, z * 0.03)
-      const u = Math.abs(x) / valleyHalfWidth(-z)
+      const u = Math.abs(x) / halfW
       const wall = smooth(0.5, 0.78, u + (n - 0.5) * 0.3)
       const forest = smooth(-12, 3, z + (n - 0.5) * 12)
       const far = smooth(-240, -285, z + (n - 0.5) * 30)
-      data[(j * ZONE.res + i) * 4 + 2] = Math.round(255 * Math.max(wall, forest, far))
+      data[(rowOff + i) * 4 + 2] = (Math.max(wall, forest, far) * 255 + 0.5) | 0
     }
   }
 
@@ -220,17 +224,29 @@ function buildPathDistance() {
       for (let k = 0; k < 3; k++) points.push([lerp(path[i][0], path[i + 1][0], k / 3), lerp(path[i][1], path[i + 1][1], k / 3)])
     }
   }
+  const pLen = points.length
+  const pxs = new Float32Array(pLen)
+  const pzs = new Float32Array(pLen)
+  for (let p = 0; p < pLen; p++) {
+    pxs[p] = points[p][0]
+    pzs[p] = points[p][1]
+  }
   const { minX, minZ, cell, columns, rows } = PATH_FIELD
-  const field = new Float32Array((columns + 1) * (rows + 1))
+  const stride = columns + 1
+  const field = new Float32Array(stride * (rows + 1))
   for (let j = 0; j <= rows; j++) {
+    const gz = minZ + j * cell
+    const rowOff = j * stride
     for (let i = 0; i <= columns; i++) {
+      const gx = minX + i * cell
       let best = Infinity
-      for (const [px, pz] of points) {
-        const dx = px - (minX + i * cell)
-        const dz = pz - (minZ + j * cell)
-        best = Math.min(best, dx * dx + dz * dz)
+      for (let p = 0; p < pLen; p++) {
+        const dx = pxs[p] - gx
+        const dz = pzs[p] - gz
+        const d2 = dx * dx + dz * dz
+        if (d2 < best) best = d2
       }
-      field[j * (columns + 1) + i] = Math.sqrt(best)
+      field[rowOff + i] = Math.sqrt(best)
     }
   }
   const coarse = (x: number, z: number) => {
@@ -239,9 +255,9 @@ function buildPathDistance() {
     if (fx < 0 || fz < 0 || fx >= columns || fz >= rows) return 1000
     const i = Math.floor(fx)
     const j = Math.floor(fz)
-    const k = j * (columns + 1) + i
+    const k = j * stride + i
     const top = lerp(field[k], field[k + 1], fx - i)
-    const bottom = lerp(field[k + columns + 1], field[k + columns + 2], fx - i)
+    const bottom = lerp(field[k + stride], field[k + stride + 1], fx - i)
     return lerp(top, bottom, fz - j)
   }
   // The grid rounds off the path's edge. Within one bucket of a path the distance is exact, from the points near by.
@@ -253,16 +269,24 @@ function buildPathDistance() {
     if (bucket) bucket.push(point)
     else buckets.set(k, [point])
   }
+  const bucketLimitSq = PATH_BUCKET * PATH_BUCKET
   return (x: number, z: number) => {
     const i = Math.floor(x / PATH_BUCKET)
     const j = Math.floor(z / PATH_BUCKET)
-    let best = PATH_BUCKET * PATH_BUCKET
+    let best = bucketLimitSq
     for (let di = -1; di <= 1; di++) {
       for (let dj = -1; dj <= 1; dj++) {
-        for (const [px, pz] of buckets.get(key(i + di, j + dj)) ?? []) best = Math.min(best, (px - x) ** 2 + (pz - z) ** 2)
+        const list = buckets.get(key(i + di, j + dj))
+        if (!list) continue
+        for (let m = 0; m < list.length; m++) {
+          const dx = list[m][0] - x
+          const dz = list[m][1] - z
+          const d2 = dx * dx + dz * dz
+          if (d2 < best) best = d2
+        }
       }
     }
-    return best < PATH_BUCKET * PATH_BUCKET ? Math.sqrt(best) : Math.max(coarse(x, z), PATH_BUCKET)
+    return best < bucketLimitSq ? Math.sqrt(best) : Math.max(coarse(x, z), PATH_BUCKET)
   }
 }
 
@@ -302,10 +326,6 @@ function cloud(x: number, y: number) {
   return fbm(x * 1.05 + warp * 1.7, y * 1.05 + warp) * 0.62 + (1 - billow(x * 1.7 + 2, y * 1.7 + 2)) * 0.38
 }
 
-/**
- * The sky in a direction: az from -Z toward +X, el up, radians. chance in 0..1 frays the edges.
- * f is how thick the cloud is there.
- */
 /** how thick the cloud is in a direction, without the chance of a single stroke */
 function cloudiness(az: number, el: number) {
   const x = az * 3.6
@@ -342,7 +362,7 @@ const SKY_STEP = 0.018
 
 /** The sky: a dome of underpainting and level strokes of cloud over it. It travels with the eye. */
 function buildSky(rand: () => number) {
-  const dabs = new Dabs()
+  const dabs = new Dabs(1 << 15)
   for (let el = -0.3; el < 1.55; el += SKY_STEP) {
     const count = Math.ceil((Math.PI * 2 * Math.cos(el)) / (SKY_STEP * 1.6))
     for (let i = 0; i < count; i++) {
@@ -366,7 +386,11 @@ function buildSky(rand: () => number) {
   for (let i = 0; i < position.count; i++) {
     const az = Math.atan2(position.getX(i), -position.getZ(i))
     const el = Math.asin(clamp(position.getY(i) / (SKY_RADIUS * 1.03), -1, 1))
-    color.set(skyAt({ az, el, chance: 0.5 }).color, i * 3)
+    const c = skyAt({ az, el, chance: 0.5 }).color
+    const i3 = i * 3
+    color[i3] = c[0]
+    color[i3 + 1] = c[1]
+    color[i3 + 2] = c[2]
   }
   dome.setAttribute('aColor', new THREE.BufferAttribute(color, 3))
   const sky = new THREE.Group()
@@ -406,14 +430,16 @@ const GRASS_TUFT: Tone = { ramp: 'grass', base: 0.12, light: 0.95, noise: 0.5 }
 const FERN_TUFT: Tone = { ramp: 'forestFloor', base: 0.42, light: 0.6, noise: 0.5 }
 
 /** The ground: its under mesh goes into the scene, its strokes and its grass onto the canvas. */
-function buildGround({ canvas, zones, pathDistance }: { canvas: Canvas; zones: ReturnType<typeof buildZones>; pathDistance: (x: number, z: number) => number }) {
+async function buildGround({ canvas, zones, pathDistance }: { canvas: Canvas; zones: ReturnType<typeof buildZones>; pathDistance: (x: number, z: number) => number }) {
   const { rand } = canvas
   const { minX, maxX, minZ, maxZ, step } = GROUND
   const nx = Math.round((maxX - minX) / step) + 1
   const nz = Math.round((maxZ - minZ) / step) + 1
   const heights = new Float32Array(nx * nz)
   for (let j = 0; j < nz; j++) {
-    for (let i = 0; i < nx; i++) heights[j * nx + i] = groundHeight(minX + i * step, minZ + j * step)
+    const z = minZ + j * step
+    const rowOff = j * nx
+    for (let i = 0; i < nx; i++) heights[rowOff + i] = groundHeight(minX + i * step, z)
   }
   // height from the grid, so dabs sit on the under mesh
   const heightAt = (x: number, z: number) => {
@@ -427,7 +453,7 @@ function buildGround({ canvas, zones, pathDistance }: { canvas: Canvas; zones: R
   const normalAt = (x: number, z: number): Vec3 => {
     const dx = heightAt(x + 1.25, z) - heightAt(x - 1.25, z)
     const dz = heightAt(x, z + 1.25) - heightAt(x, z - 1.25)
-    const length = Math.hypot(dx, 2.5, dz)
+    const length = Math.sqrt(dx * dx + 6.25 + dz * dz)
     return [-dx / length, 2.5 / length, -dz / length]
   }
   // deep in the forest at the start everything is darker
@@ -469,19 +495,33 @@ function buildGround({ canvas, zones, pathDistance }: { canvas: Canvas; zones: R
   const position = new Float32Array(nx * nz * 3)
   const color = new Float32Array(nx * nz * 3)
   for (let j = 0; j < nz; j++) {
+    const z = minZ + j * step
+    const rowOff = j * nx
     for (let i = 0; i < nx; i++) {
       const x = minX + i * step
-      const z = minZ + j * step
+      const idx = (rowOff + i) * 3
       // a little below the strokes, so none of them is buried where the ground curves
-      position.set([x, heights[j * nx + i] - UNDER_GROUND_DROP, z], (j * nx + i) * 3)
-      color.set(paintAt({ x, z, d: pathDistance(x, z), light: lightOn(...normalAt(x, z)), spread: 0.4, edge: 0.5, pick: 0.5 }).color, (j * nx + i) * 3)
+      position[idx] = x
+      position[idx + 1] = heights[rowOff + i] - UNDER_GROUND_DROP
+      position[idx + 2] = z
+      const n = normalAt(x, z)
+      const c = paintAt({ x, z, d: pathDistance(x, z), light: lightOn(n[0], n[1], n[2]), spread: 0.4, edge: 0.5, pick: 0.5 }).color
+      color[idx] = c[0]
+      color[idx + 1] = c[1]
+      color[idx + 2] = c[2]
     }
   }
   const index = new Uint32Array((nx - 1) * (nz - 1) * 6)
   for (let j = 0, k = 0; j < nz - 1; j++) {
+    const rowOff = j * nx
     for (let i = 0; i < nx - 1; i++, k += 6) {
-      const a = j * nx + i
-      index.set([a, a + nx, a + 1, a + 1, a + nx, a + nx + 1], k)
+      const a = rowOff + i
+      index[k] = a
+      index[k + 1] = a + nx
+      index[k + 2] = a + 1
+      index[k + 3] = a + 1
+      index[k + 4] = a + nx
+      index[k + 5] = a + nx + 1
     }
   }
   const geometry = new THREE.BufferGeometry()
@@ -492,26 +532,30 @@ function buildGround({ canvas, zones, pathDistance }: { canvas: Canvas; zones: R
   mesh.frustumCulled = false
   mesh.layers.enable(CASTER_LAYER)
 
+  await yieldFrame()
+
   /** the way a path runs at a spot beside it: across the slope of the distance to it */
   const pathDirection = (x: number, z: number): Vec3 => {
     const gx = pathDistance(x + 0.3, z) - pathDistance(x - 0.3, z)
     const gz = pathDistance(x, z + 0.3) - pathDistance(x, z - 0.3)
     // on the middle of a path the distance has no slope: the main path runs along z
-    return Math.hypot(gx, gz) > 0.05 ? [-gz, 0, gx] : [0, 0, 1]
+    return gx * gx + gz * gz > 0.0025 ? [-gz, 0, gx] : [0, 0, 1]
   }
   const stroke = ({ x, z, d, size }: { x: number; z: number; d: number; size: [number, number] }) => {
     const normal = normalAt(x, z)
-    const { color, path } = paintAt({ x, z, d, light: lightOn(...normal), spread: rand(), edge: rand(), pick: rand() })
+    const { color: col, path } = paintAt({ x, z, d, light: lightOn(normal[0], normal[1], normal[2]), spread: rand(), edge: rand(), pick: rand() })
     // earth is laid along the path. Grass lies any way round, though strokes near each other lie much alike
-    let dir = pathDirection(x, z)
-    if (!path) {
+    let dir: Vec3
+    if (path) {
+      dir = pathDirection(x, z)
+    } else {
       const angle = noise(x * 0.11, z * 0.11) * Math.PI * 2.6 + (rand() - 0.5) * 1.4
       dir = [Math.cos(angle), 0, Math.sin(angle)]
     }
     const k = 0.8 + rand() * 0.45
     // laid a little off the ground, each at its own height: where two overlap, the same one is always on top
     const y = heightAt(x, z) + size[0] * (0.05 + rand() * 0.25)
-    canvas.solid.lie({ at: [x, y, z], normal, dir, size: [size[0] * k, size[1] * k], color })
+    canvas.solid.lie({ at: [x, y, z], normal, dir, size: [size[0] * k, size[1] * k], color: col })
   }
   let inner = 0
   for (const band of GROUND_BANDS) {
@@ -532,6 +576,7 @@ function buildGround({ canvas, zones, pathDistance }: { canvas: Canvas; zones: R
       }
     }
     inner = band.reach
+    await yieldFrame()
   }
   for (let z = minZ; z < maxZ; z += FAR_GROUND.step) {
     for (let x = minX; x < maxX; x += FAR_GROUND.step) {
@@ -541,6 +586,8 @@ function buildGround({ canvas, zones, pathDistance }: { canvas: Canvas; zones: R
       stroke({ x: px, z: pz, d: 1000, size: FAR_GROUND.size })
     }
   }
+
+  await yieldFrame()
 
   // grass and fern: in drifts beside the paths, where the player sees them close
   for (let gz = NEAR.minZ; gz < NEAR.maxZ; gz += TUFT_STEP) {
@@ -639,21 +686,40 @@ const MOUNTAIN: SolidStyle = { ramp: 'mountain', base: -0.45, light: 1.4, noise:
 
 // ---------- world ----------
 
-export function buildWorld() {
+export async function buildWorld(onProgress?: (pct: number, label: string) => void) {
   const scene = new THREE.Scene()
   const colliders: Collider[] = []
+
+  onProgress?.(0.18, 'mapping valley paths')
+  await yieldFrame()
   const zones = buildZones()
   const pathDistance = buildPathDistance()
   const rand = mulberry(20260715)
   const range = (a: number, b: number) => lerp(a, b, rand())
-  const canvas: Canvas = { under: new Under(), solid: new Dabs(), wood: new Dabs(), leaves: new Dabs(), blades: new Dabs(), rand }
+  // Pre-size dab buffers close to final counts to avoid repeated multi-megabyte reallocations.
+  const canvas: Canvas = {
+    under: new Under(),
+    solid: new Dabs(1 << 19),
+    wood: new Dabs(1 << 18),
+    leaves: new Dabs(1 << 20),
+    blades: new Dabs(1 << 18),
+    rand,
+  }
   // what stands beyond the valley is painted on a canvas of its own
-  const farDabs = new Dabs()
+  const farDabs = new Dabs(1 << 17)
   const far: Canvas = { ...canvas, under: new Under(), solid: farDabs, wood: farDabs }
 
+  onProgress?.(0.26, 'painting twilight sky')
+  await yieldFrame()
   const sky = buildSky(rand)
   scene.add(sky)
-  scene.add(buildGround({ canvas, zones, pathDistance }))
+
+  onProgress?.(0.34, 'laying meadow & earth')
+  await yieldFrame()
+  scene.add(await buildGround({ canvas, zones, pathDistance }))
+
+  onProgress?.(0.5, 'growing dark forest')
+  await yieldFrame()
 
   // ----- forest at the start: dark trunks, dark crowns that frame the view -----
   const bigTree = ({ x, z, radius, height, crown = true }: { x: number; z: number; radius: number; height: number; crown?: boolean }) => {
@@ -711,6 +777,9 @@ export function buildWorld() {
     const wall = new THREE.CylinderGeometry(128, 128, 46, 72, 1, true, THREE.MathUtils.degToRad(-128), THREE.MathUtils.degToRad(256)).scale(-1, 1, 1)
     paintSolid(canvas, { geometry: wall, style: FOREST_WALL, bias: -0.12, matrix: translation([0, 14, 18]) })
   }
+
+  onProgress?.(0.62, 'painting valley woods')
+  await yieldFrame()
 
   // ----- bushes -----
   const bush = ({ x, z, size, style, bias }: { x: number; z: number; size: number; style: CrownStyle; bias: number }) => {
@@ -776,6 +845,9 @@ export function buildWorld() {
     leafyTree({ x, z, size: range(0.5, 0.8) })
   }
 
+  onProgress?.(0.72, 'planting ridge firs')
+  await yieldFrame()
+
   // ----- firs on the valley walls and the far hills -----
   {
     const plant = ({ x, z, scale }: { x: number; z: number; scale: number }) => {
@@ -804,6 +876,9 @@ export function buildWorld() {
       }
     }
   }
+
+  onProgress?.(0.8, 'raising village & castle')
+  await yieldFrame()
 
   // ----- village -----
   const house = ({ x, z, turn, w, d, h, roofBias = 0 }: { x: number; z: number; turn: number; w: number; d: number; h: number; roofBias?: number }) => {
@@ -875,10 +950,14 @@ export function buildWorld() {
     const nz = 93
     const position = new Float32Array(nx * nz * 3)
     for (let j = 0; j < nz; j++) {
+      const z = minZ + j * step
+      const rowOff = j * nx
       for (let i = 0; i < nx; i++) {
         const x = minX + i * step
-        const z = minZ + j * step
-        position.set([x, mountainHeight(x, z), z], (j * nx + i) * 3)
+        const idx = (rowOff + i) * 3
+        position[idx] = x
+        position[idx + 1] = mountainHeight(x, z)
+        position[idx + 2] = z
       }
     }
     const index: number[] = []
@@ -1039,6 +1118,9 @@ export function buildWorld() {
   bank({ z: -600, floor: -70, top: 40, swell: 40, width: 2800, size: 13, colors: [hex('#39396a'), hex('#4b4871'), hex('#5f5779')], seed: 3.7 })
   bank({ z: -990, floor: -70, top: 95, swell: 60, width: 3600, size: 20, colors: [hex('#29285a'), hex('#39396a'), hex('#4b4871')], seed: 11.3 })
 
+  onProgress?.(0.86, 'assembling brush meshes')
+  await yieldFrame()
+
   // the underpainting of the valley is what stands in the sun's way
   const under = canvas.under.build()
   under.layers.enable(CASTER_LAYER)
@@ -1061,4 +1143,4 @@ export function buildWorld() {
   }
 }
 
-export type World = ReturnType<typeof buildWorld>
+export type World = Awaited<ReturnType<typeof buildWorld>>

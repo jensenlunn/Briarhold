@@ -4,12 +4,14 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
     <title>Castle Valley</title>
+    <link rel="preload" href="/sprites/torch.png" as="image" />
+    <link rel="preload" href="/sprites/sword.png" as="image" />
     <style>
       html,
       body {
         margin: 0;
         height: 100%;
-        background: #000;
+        background: #0d110e;
         overflow: hidden;
         overscroll-behavior: none;
       }
@@ -21,6 +23,85 @@
         user-select: none;
         -webkit-user-select: none;
         cursor: crosshair;
+        opacity: 0;
+        transition: opacity 0.75s cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      canvas.ready {
+        opacity: 1;
+      }
+      #boot {
+        position: fixed;
+        inset: 0;
+        z-index: 20;
+        display: grid;
+        place-items: center;
+        background:
+          radial-gradient(ellipse 70% 55% at 50% 42%, rgba(56, 52, 92, 0.42), transparent 72%),
+          radial-gradient(circle at 24% 84%, rgba(214, 114, 42, 0.16), transparent 46%),
+          repeating-linear-gradient(0deg, rgba(230, 213, 164, 0.022) 0 1px, transparent 1px 4px),
+          repeating-linear-gradient(90deg, rgba(230, 213, 164, 0.018) 0 1px, transparent 1px 4px),
+          linear-gradient(180deg, #121524 0%, #0d120f 62%, #090c0a 100%);
+        color: #e6d5a4;
+        font-family: ui-serif, Georgia, 'Times New Roman', serif;
+        transition: opacity 0.75s cubic-bezier(0.22, 1, 0.36, 1), transform 0.75s cubic-bezier(0.22, 1, 0.36, 1);
+        will-change: opacity, transform;
+      }
+      #boot.done {
+        opacity: 0;
+        transform: scale(1.025);
+        pointer-events: none;
+      }
+      .boot-card {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 18px;
+        padding: 24px;
+        width: min(320px, 82vw);
+        text-align: center;
+      }
+      .boot-title {
+        margin: 0;
+        font-size: clamp(22px, 4vw, 30px);
+        font-weight: 500;
+        letter-spacing: 0.24em;
+        text-indent: 0.24em;
+        text-transform: uppercase;
+        color: #efe2be;
+        text-shadow: 0 2px 18px rgba(0, 0, 0, 0.65);
+      }
+      .boot-track {
+        position: relative;
+        width: 100%;
+        height: 2px;
+        background: rgba(230, 213, 164, 0.16);
+        overflow: hidden;
+      }
+      #boot-bar {
+        position: absolute;
+        inset: 0;
+        background: linear-gradient(90deg, #a66a38, #e6d5a4);
+        transform-origin: left center;
+        transform: scaleX(0.06);
+        transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+        will-change: transform;
+      }
+      #boot-stage {
+        margin: 0;
+        font: 12px/1.4 ui-monospace, Menlo, monospace;
+        letter-spacing: 0.12em;
+        color: rgba(230, 213, 164, 0.76);
+        text-transform: lowercase;
+        animation: boot-breathe 2.2s ease-in-out infinite;
+      }
+      @keyframes boot-breathe {
+        0%,
+        100% {
+          opacity: 0.55;
+        }
+        50% {
+          opacity: 0.95;
+        }
       }
       #hint {
         position: fixed;
@@ -33,7 +114,11 @@
         color: #e6d5a4;
         text-shadow: 0 1px 0 #000;
         pointer-events: none;
+        opacity: 0;
         transition: opacity 1.2s;
+      }
+      #hint.ready {
+        opacity: 1;
       }
       #jump {
         position: fixed;
@@ -47,10 +132,14 @@
         font: 11px/1 ui-monospace, Menlo, monospace;
         letter-spacing: 0.08em;
         color: #e6d5a4;
-        opacity: 0.7;
+        opacity: 0;
         touch-action: none;
         user-select: none;
         -webkit-user-select: none;
+        transition: opacity 0.6s;
+      }
+      #jump.ready {
+        opacity: 0.7;
       }
       .touch,
       .mouse,
@@ -73,6 +162,13 @@
     </style>
   </head>
   <body>
+    <div id="boot" role="status" aria-live="polite">
+      <div class="boot-card">
+        <h1 class="boot-title">Castle Valley</h1>
+        <div class="boot-track"><div id="boot-bar"></div></div>
+        <p id="boot-stage">preparing canvas&hellip;</p>
+      </div>
+    </div>
     <div id="hint">
       <span class="mouse">click to look &middot; WASD to walk &middot; shift to run &middot; space to jump &middot; click to swing &middot; M mutes</span>
       <span class="touch">left thumb walks &middot; right thumb looks &middot; tap to swing</span>

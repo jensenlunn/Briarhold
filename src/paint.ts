@@ -10,7 +10,7 @@
 // Because every dab is pinned to the world, the paint stays on things as the eye moves. Far away only a share of
 // the dabs is drawn, each grown to stand for its neighbours; which ones stay never changes.
 import * as THREE from 'three'
-import { BRUSH_COLUMNS, BRUSH_ROWS, createBrushSheet } from './brush.ts'
+import { BRUSH_COLUMNS, BRUSH_ROWS } from './brush.ts'
 
 // ---------- math and noise ----------
 
@@ -146,6 +146,8 @@ export const LIGHT_DIR = new THREE.Vector3(-0.55, 0.75, 0.35).normalize()
 export const lightOn = (nx: number, ny: number, nz: number) => (nx * LIGHT_DIR.x + ny * LIGHT_DIR.y + nz * LIGHT_DIR.z) * 0.5 + 0.5
 
 const tShade: { value: THREE.Texture | null } = { value: null }
+// Populated asynchronously during boot so importing paint.ts never freezes the first paint.
+const placeholderBrush = new THREE.DataTexture(new Uint8Array([0, 0, 0, 0]), 1, 1)
 
 /** Uniforms shared by every painted material. uPixel and uRef are set on resize, the shade by bakeShade. */
 export const shared = {
@@ -158,7 +160,7 @@ export const shared = {
   uImpasto: { value: 1 },
   // the way the wind blows over the ground (x, z): from the left of the first view, and a little toward it
   uWind: { value: new THREE.Vector2(0.94, 0.34).normalize() },
-  tBrush: { value: createBrushSheet() },
+  tBrush: { value: placeholderBrush },
   // a stroke narrower than x reference pixels on the canvas is plain, one wider than y has all its detail;
   // z: how much of the broken colour a plain stroke keeps
   uFine: { value: new THREE.Vector3(1.2, 3.2, 0.6) },
@@ -523,13 +525,21 @@ let meshes = 0
 
 /** Collects dabs and builds one instanced mesh from them. */
 export class Dabs {
-  private pos = new Float32Array(INITIAL_DABS * 3)
-  private data = new Float32Array(INITIAL_DABS * 4)
-  private dir = new Int8Array(INITIAL_DABS * 4)
-  private normal = new Int8Array(INITIAL_DABS * 4)
-  private color = new Uint8Array(INITIAL_DABS * 4)
+  private pos: Float32Array
+  private data: Float32Array
+  private dir: Int8Array
+  private normal: Int8Array
+  private color: Uint8Array
   private seed = 1
   count = 0
+
+  constructor(initial = INITIAL_DABS) {
+    this.pos = new Float32Array(initial * 3)
+    this.data = new Float32Array(initial * 4)
+    this.dir = new Int8Array(initial * 4)
+    this.normal = new Int8Array(initial * 4)
+    this.color = new Uint8Array(initial * 4)
+  }
 
   private slot() {
     if (this.count * 3 === this.pos.length) {
@@ -559,27 +569,65 @@ export class Dabs {
   }
 
   /** what both kinds share: the place, the direction, the colour and the marks. `foot` is added by face() */
-  private put(i: number, dab: FacingDab | LyingDab) {
-    const length = Math.hypot(...dab.dir) || 1
-    this.pos.set(dab.at, i * 3)
-    this.dir.set([(dab.dir[0] / length) * 127, (dab.dir[1] / length) * 127, (dab.dir[2] / length) * 127], i * 4)
-    this.color.set([clamp(dab.color[0], 0, 1) * 255, clamp(dab.color[1], 0, 1) * 255, clamp(dab.color[2], 0, 1) * 255, dab.marks ?? MARKS.any], i * 4)
+  private put(i3: number, i4: number, dab: FacingDab | LyingDab) {
+    const at = dab.at
+    this.pos[i3] = at[0]
+    this.pos[i3 + 1] = at[1]
+    this.pos[i3 + 2] = at[2]
+
+    const d = dab.dir
+    const dx = d[0]
+    const dy = d[1]
+    const dz = d[2]
+    const inv = 127 / (Math.sqrt(dx * dx + dy * dy + dz * dz) || 1)
+    this.dir[i4] = dx * inv
+    this.dir[i4 + 1] = dy * inv
+    this.dir[i4 + 2] = dz * inv
+
+    const c = dab.color
+    const r = c[0]
+    const g = c[1]
+    const b = c[2]
+    this.color[i4] = (r < 0 ? 0 : r > 1 ? 1 : r) * 255
+    this.color[i4 + 1] = (g < 0 ? 0 : g > 1 ? 1 : g) * 255
+    this.color[i4 + 2] = (b < 0 ? 0 : b > 1 ? 1 : b) * 255
+    this.color[i4 + 3] = dab.marks ?? MARKS.any
   }
 
   face(dab: FacingDab) {
     const i = this.slot()
-    this.put(i, dab)
-    if (dab.foot) this.color[i * 4 + 3] += FOOT
-    this.data.set([dab.size[0], dab.size[1], dab.pinned ? 0 : this.rank(), dab.bend ?? 1], i * 4)
-    this.dir[i * 4 + 3] = clamp(dab.lift ?? 0.5, -1, 1) * 127
-    if (dab.normal) this.normal.set([dab.normal[0] * 127, dab.normal[1] * 127, dab.normal[2] * 127], i * 4)
+    const i3 = i * 3
+    const i4 = i * 4
+    this.put(i3, i4, dab)
+    if (dab.foot) this.color[i4 + 3] += FOOT
+    this.data[i4] = dab.size[0]
+    this.data[i4 + 1] = dab.size[1]
+    this.data[i4 + 2] = dab.pinned ? 0 : this.rank()
+    this.data[i4 + 3] = dab.bend ?? 1
+    const lift = dab.lift ?? 0.5
+    this.dir[i4 + 3] = (lift < -1 ? -1 : lift > 1 ? 1 : lift) * 127
+    const n = dab.normal
+    if (n) {
+      this.normal[i4] = n[0] * 127
+      this.normal[i4 + 1] = n[1] * 127
+      this.normal[i4 + 2] = n[2] * 127
+    }
   }
 
   lie(dab: LyingDab) {
     const i = this.slot()
-    this.put(i, dab)
-    this.data.set([dab.size[0], dab.size[1], this.rank(), 0], i * 4)
-    this.normal.set([dab.normal[0] * 127, dab.normal[1] * 127, dab.normal[2] * 127, 127], i * 4)
+    const i3 = i * 3
+    const i4 = i * 4
+    this.put(i3, i4, dab)
+    this.data[i4] = dab.size[0]
+    this.data[i4 + 1] = dab.size[1]
+    this.data[i4 + 2] = this.rank()
+    this.data[i4 + 3] = 0
+    const n = dab.normal
+    this.normal[i4] = n[0] * 127
+    this.normal[i4 + 1] = n[1] * 127
+    this.normal[i4 + 2] = n[2] * 127
+    this.normal[i4 + 3] = 127
   }
 
   /** The dabs as they are now. Things that move share one geometry between many meshes. */
@@ -692,8 +740,16 @@ export function buildFlyingLeaves({ count, colors, box, speed, rand }: { count: 
   const seed = new Float32Array(count * 4)
   const color = new Float32Array(count * 3)
   for (let i = 0; i < count; i++) {
-    seed.set([rand(), rand(), rand(), rand()], i * 4)
-    color.set(colors[Math.floor(rand() * colors.length)], i * 3)
+    const i4 = i * 4
+    seed[i4] = rand()
+    seed[i4 + 1] = rand()
+    seed[i4 + 2] = rand()
+    seed[i4 + 3] = rand()
+    const col = colors[Math.floor(rand() * colors.length)]
+    const i3 = i * 3
+    color[i3] = col[0]
+    color[i3 + 1] = col[1]
+    color[i3 + 2] = col[2]
   }
   geometry.setAttribute('aSeed', new THREE.InstancedBufferAttribute(seed, 4))
   geometry.setAttribute('aColor', new THREE.InstancedBufferAttribute(color, 3))

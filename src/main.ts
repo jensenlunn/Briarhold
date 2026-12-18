@@ -3,9 +3,10 @@
 import * as THREE from 'three'
 import { buildAudio } from './audio.ts'
 import type { SoundName } from './audio.ts'
+import { createBrushSheetAsync } from './brush.ts'
+import { buildMobs } from './mobs.ts'
 import type { MobEvent } from './mobs.ts'
 import { bakeShade, gustAt, shared } from './paint.ts'
-import { buildMobs } from './mobs.ts'
 import { buildViewModel } from './viewmodel.ts'
 import { BACKDROP, buildWorld, groundHeight, pushOut } from './world.ts'
 
@@ -58,13 +59,17 @@ const DOWN_EYE_HEIGHT = 0.4
 const MOB_SOUNDS: Record<MobEvent['type'], SoundName> = { alert: 'goblinAlert', blow: 'club', hurt: 'goblinHurt', death: 'goblinDeath', idle: 'goblinIdle' }
 const ALERT_STAGGER_SECONDS = 0.35
 
-const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' })
-// colours are mixed as they should look on screen: nothing converts them
-renderer.outputColorSpace = THREE.LinearSRGBColorSpace
-renderer.setClearColor(new THREE.Color().setRGB(...BACKDROP, THREE.LinearSRGBColorSpace))
-renderer.autoClear = false
-const canvas = renderer.domElement
-document.body.appendChild(canvas)
+const bootEl = document.getElementById('boot')
+const bootBar = document.getElementById('boot-bar')
+const bootStage = document.getElementById('boot-stage')
+
+function setProgress(ratio: number, label: string) {
+  if (bootBar) bootBar.style.transform = `scaleX(${Math.max(0.06, Math.min(1, ratio))})`
+  if (bootStage) bootStage.textContent = label
+}
+
+const nextFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+const yieldTick = () => new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)))
 
 // ---------- the finish ----------
 
@@ -167,369 +172,416 @@ void main() {
 }
 `
 
-// the samples cut the edges of the strokes (alpha to coverage)
-const picture = new THREE.WebGLRenderTarget(1, 1, { samples: 4, depthBuffer: true })
-const finish = new THREE.Mesh(
-  new THREE.PlaneGeometry(2, 2),
-  new THREE.ShaderMaterial({
-    uniforms: {
-      tColor: { value: picture.texture },
-      uTexel: { value: new THREE.Vector2(1, 1) },
-      uSmooth: { value: 1 },
-      uSharp: { value: 0.8 },
-      uShade: { value: new THREE.Vector3(0.88, 0.9, 1.12) },
-      uLight: { value: new THREE.Vector3(1.04, 1.0, 0.94) },
-      uLift: { value: new THREE.Vector3(0.012, 0.008, 0.03) },
-      uSaturation: { value: 1 },
-      uCanvas: { value: 1 },
-      uVarnish: { value: 0.22 },
-      uHurt: { value: 0 },
-      uDark: { value: 0 },
-    },
-    vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
-    fragmentShader: FINISH_FRAGMENT,
-    depthTest: false,
-    depthWrite: false,
-  }),
-)
-finish.frustumCulled = false
-const flat = new THREE.Camera()
+async function boot() {
+  setProgress(0.08, 'mixing oil brushes')
+  await yieldTick()
 
-const world = buildWorld()
-const mobs = buildMobs({ scene: world.scene, colliders: world.colliders, walkable: world.walkable })
-const hands = buildViewModel({ hearts: MAX_HEALTH })
-const audio = buildAudio()
-// the sun's shade over the part of the valley the player can walk
-bakeShade({ renderer, scene: world.scene, center: new THREE.Vector3(0, 0, -75), half: 260 })
-const camera = new THREE.PerspectiveCamera(70, 1, 0.25, 9000)
-camera.rotation.order = 'YXZ'
+  const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' })
+  // colours are mixed as they should look on screen: nothing converts them
+  renderer.outputColorSpace = THREE.LinearSRGBColorSpace
+  renderer.setClearColor(new THREE.Color().setRGB(...BACKDROP, THREE.LinearSRGBColorSpace))
+  renderer.autoClear = false
+  const canvas = renderer.domElement
+  document.body.appendChild(canvas)
 
-const player = {
-  ...world.start,
-  vx: 0,
-  vz: 0,
-  bob: 0,
-  stride: 0,
-  // In a jump: the height of the feet and their speed upward. On the ground the feet are where the ground is.
-  grounded: true,
-  y: 0,
-  vy: 0,
-  /** how far the last landing still dips the eye, metres */
-  dip: 0,
-  /** hearts left, and seconds since the last blow or the last heart that came back */
-  health: MAX_HEALTH,
-  calm: 0,
-  /** seconds since the player was struck down, or -1 */
-  down: -1,
-  /** 1 right after a blow, then it fades: the picture reddens and the eye jolts */
-  blow: 0,
-}
+  // the samples cut the edges of the strokes (alpha to coverage)
+  const picture = new THREE.WebGLRenderTarget(1, 1, { samples: 4, depthBuffer: true })
+  const finish = new THREE.Mesh(
+    new THREE.PlaneGeometry(2, 2),
+    new THREE.ShaderMaterial({
+      uniforms: {
+        tColor: { value: picture.texture },
+        uTexel: { value: new THREE.Vector2(1, 1) },
+        uSmooth: { value: 1 },
+        uSharp: { value: 0.8 },
+        uShade: { value: new THREE.Vector3(0.88, 0.9, 1.12) },
+        uLight: { value: new THREE.Vector3(1.04, 1.0, 0.94) },
+        uLift: { value: new THREE.Vector3(0.012, 0.008, 0.03) },
+        uSaturation: { value: 1 },
+        uCanvas: { value: 1 },
+        uVarnish: { value: 0.22 },
+        uHurt: { value: 0 },
+        uDark: { value: 0 },
+      },
+      vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+      fragmentShader: FINISH_FRAGMENT,
+      depthTest: false,
+      depthWrite: false,
+    }),
+  )
+  finish.frustumCulled = false
+  const flat = new THREE.Camera()
 
-// the share of the screen's pixels that are drawn: falls when frames are slow, see keepPace
-let sharpness = 1
+  const oldBrush = shared.tBrush.value
+  shared.tBrush.value = await createBrushSheetAsync((done, total) => {
+    setProgress(0.08 + (done / total) * 0.08, 'mixing oil brushes')
+  })
+  oldBrush.dispose()
 
-function resize() {
-  const short = Math.min(innerWidth, innerHeight)
-  const least = Math.min(devicePixelRatio, MIN_SHORT_SIDE_PIXELS / short)
-  const ratio = Math.max(least, Math.min(devicePixelRatio, MAX_SHORT_SIDE_PIXELS / short) * sharpness)
-  renderer.setPixelRatio(ratio)
-  renderer.setSize(innerWidth, innerHeight)
-  picture.setSize(Math.round(innerWidth * ratio), Math.round(innerHeight * ratio))
-  finish.material.uniforms.uTexel.value.set(1 / picture.width, 1 / picture.height)
-  camera.aspect = innerWidth / innerHeight
-  // The scene is composed for a tall screen: a wide one keeps a similar horizontal view, and the shapes between
-  // go from one to the other, so a square screen still shows the castle whole.
-  camera.fov = THREE.MathUtils.lerp(TALL_FOV, WIDE_FOV, THREE.MathUtils.smoothstep(camera.aspect, TALL_ASPECT, WIDE_ASPECT))
-  camera.updateProjectionMatrix()
-  shared.uPixel.value = (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))) / (innerHeight * ratio)
-  shared.uRef.value = (short * ratio) / REFERENCE_SHORT_SIDE
-  hands.resize((innerWidth * REFERENCE_SHORT_SIDE) / short, (innerHeight * REFERENCE_SHORT_SIDE) / short)
-}
-addEventListener('resize', () => {
-  sharpness = 1
-  resize()
-})
-resize()
+  const world = await buildWorld((pct, label) => setProgress(pct, label))
 
-const pace = { frames: 0, slow: 0 }
-/** Counts slow frames. When most of the last frames were slow, the picture is drawn with fewer pixels. */
-function keepPace(seconds: number) {
-  pace.frames++
-  if (seconds > SLOW_FRAME_SECONDS) pace.slow++
-  if (pace.frames < PACE_FRAMES) return
-  const short = Math.min(innerWidth, innerHeight)
-  const drawn = Math.min(picture.width, picture.height)
-  if (pace.slow > PACE_FRAMES / 2 && drawn > Math.min(short * devicePixelRatio, MIN_SHORT_SIDE_PIXELS)) {
-    sharpness *= PIXEL_STEP
+  setProgress(0.9, 'waking forest creatures')
+  await yieldTick()
+  const mobs = buildMobs({ scene: world.scene, colliders: world.colliders, walkable: world.walkable })
+  const hands = buildViewModel({ hearts: MAX_HEALTH })
+  const audio = buildAudio()
+
+  setProgress(0.94, 'baking sunlight & shade')
+  await yieldTick()
+  // the sun's shade over the part of the valley the player can walk
+  bakeShade({ renderer, scene: world.scene, center: new THREE.Vector3(0, 0, -75), half: 260 })
+  const camera = new THREE.PerspectiveCamera(70, 1, 0.25, 9000)
+  camera.rotation.order = 'YXZ'
+
+  const player = {
+    ...world.start,
+    vx: 0,
+    vz: 0,
+    bob: 0,
+    stride: 0,
+    // In a jump: the height of the feet and their speed upward. On the ground the feet are where the ground is.
+    grounded: true,
+    y: 0,
+    vy: 0,
+    /** how far the last landing still dips the eye, metres */
+    dip: 0,
+    /** hearts left, and seconds since the last blow or the last heart that came back */
+    health: MAX_HEALTH,
+    calm: 0,
+    /** seconds since the player was struck down, or -1 */
+    down: -1,
+    /** 1 right after a blow, then it fades: the picture reddens and the eye jolts */
+    blow: 0,
+  }
+
+  // the share of the screen's pixels that are drawn: falls when frames are slow, see keepPace
+  let sharpness = 1
+
+  function resize() {
+    const short = Math.min(innerWidth, innerHeight)
+    const least = Math.min(devicePixelRatio, MIN_SHORT_SIDE_PIXELS / short)
+    const ratio = Math.max(least, Math.min(devicePixelRatio, MAX_SHORT_SIDE_PIXELS / short) * sharpness)
+    renderer.setPixelRatio(ratio)
+    renderer.setSize(innerWidth, innerHeight)
+    picture.setSize(Math.round(innerWidth * ratio), Math.round(innerHeight * ratio))
+    finish.material.uniforms.uTexel.value.set(1 / picture.width, 1 / picture.height)
+    camera.aspect = innerWidth / innerHeight
+    // The scene is composed for a tall screen: a wide one keeps a similar horizontal view, and the shapes between
+    // go from one to the other, so a square screen still shows the castle whole.
+    camera.fov = THREE.MathUtils.lerp(TALL_FOV, WIDE_FOV, THREE.MathUtils.smoothstep(camera.aspect, TALL_ASPECT, WIDE_ASPECT))
+    camera.updateProjectionMatrix()
+    shared.uPixel.value = (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))) / (innerHeight * ratio)
+    shared.uRef.value = (short * ratio) / REFERENCE_SHORT_SIDE
+    hands.resize((innerWidth * REFERENCE_SHORT_SIDE) / short, (innerHeight * REFERENCE_SHORT_SIDE) / short)
+  }
+  addEventListener('resize', () => {
+    sharpness = 1
     resize()
-  }
-  pace.frames = 0
-  pace.slow = 0
-}
+  })
+  resize()
 
-// ---------- input ----------
-
-const keys = new Set<string>()
-const stick = { x: 0, y: 0 }
-const hint = document.querySelector<HTMLElement>('#hint')!
-let turnSpeed = 0
-
-function look({ dx, dy, speed }: { dx: number; dy: number; speed: number }) {
-  player.yaw -= dx * speed
-  player.pitch = THREE.MathUtils.clamp(player.pitch - dy * speed, -MAX_PITCH, MAX_PITCH)
-  turnSpeed -= dx * speed * 30
-}
-
-/** the sword is swung, if the player stands and it is not in a swing already */
-function swing() {
-  if (player.down < 0 && hands.swing()) audio.play({ sound: 'swing' })
-}
-
-// a browser makes no sound before the player touches the page
-for (const type of ['keydown', 'pointerdown', 'pointerup'] as const) addEventListener(type, () => audio.unlock())
-
-addEventListener('keydown', (event) => {
-  keys.add(event.code)
-  if (event.code === 'KeyF' || event.code === 'KeyE') swing()
-  if (event.code === 'KeyM') audio.toggleMute()
-})
-addEventListener('keyup', (event) => keys.delete(event.code))
-addEventListener('blur', () => keys.clear())
-
-canvas.addEventListener('mousedown', () => {
-  if (document.pointerLockElement === canvas) return swing()
-  // Returns a promise only in newer browsers. A refused lock needs no handling: the next click asks again.
-  void Promise.resolve(canvas.requestPointerLock?.()).catch(() => {})
-})
-addEventListener('mousemove', (event) => {
-  if (document.pointerLockElement === canvas) look({ dx: event.movementX, dy: event.movementY, speed: LOOK_SPEED })
-})
-
-// touch: left half is a movement stick, right half drags the view, a tap swings the sword
-// no emulated mouse events after a touch
-canvas.addEventListener('touchstart', (event) => event.preventDefault(), { passive: false })
-const touches = new Map<number, { startX: number; startY: number; lastX: number; lastY: number; move: boolean; travelled: number }>()
-canvas.addEventListener('pointerdown', (event) => {
-  if (event.pointerType === 'mouse') return
-  canvas.setPointerCapture(event.pointerId)
-  touches.set(event.pointerId, { startX: event.clientX, startY: event.clientY, lastX: event.clientX, lastY: event.clientY, move: event.clientX < innerWidth / 2, travelled: 0 })
-})
-canvas.addEventListener('pointermove', (event) => {
-  const touch = touches.get(event.pointerId)
-  if (!touch) return
-  const dx = event.clientX - touch.lastX
-  const dy = event.clientY - touch.lastY
-  touch.lastX = event.clientX
-  touch.lastY = event.clientY
-  touch.travelled += Math.abs(dx) + Math.abs(dy)
-  if (touch.move) {
-    stick.x = THREE.MathUtils.clamp((event.clientX - touch.startX) / STICK_RADIUS, -1, 1)
-    stick.y = THREE.MathUtils.clamp((event.clientY - touch.startY) / STICK_RADIUS, -1, 1)
-  } else {
-    look({ dx, dy, speed: TOUCH_LOOK_SPEED })
-  }
-})
-const endTouch = (event: PointerEvent) => {
-  const touch = touches.get(event.pointerId)
-  if (!touch) return
-  touches.delete(event.pointerId)
-  if (touch.move) stick.x = stick.y = 0
-  else if (touch.travelled < 8) swing()
-}
-canvas.addEventListener('pointerup', endTouch)
-canvas.addEventListener('pointercancel', endTouch)
-
-// touch: a button to jump, held like the space bar
-const jumpButton = document.querySelector<HTMLElement>('#jump')!
-let jumpHeld = false
-jumpButton.addEventListener('pointerdown', (event) => {
-  event.preventDefault()
-  jumpHeld = true
-})
-for (const type of ['pointerup', 'pointercancel', 'pointerleave'] as const) jumpButton.addEventListener(type, () => (jumpHeld = false))
-
-// ---------- simulation ----------
-
-function moveInput() {
-  const x = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0) + stick.x
-  const y = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0) - stick.y
-  const length = Math.hypot(x, y)
-  return length > 1 ? { x: x / length, y: y / length } : { x, y }
-}
-
-/** height of the feet above the ground */
-const airOf = () => (player.grounded ? 0 : Math.max(0, player.y - groundHeight(player.x, player.z)))
-
-/** what the creatures know of the player */
-const prey = () => ({ x: player.x, z: player.z, air: airOf(), alive: player.down < 0 })
-
-function hurt(damage: number) {
-  player.health = Math.max(0, player.health - damage)
-  player.calm = 0
-  player.blow = 1
-  audio.play({ sound: player.health > 0 ? 'hurt' : 'down' })
-  if (player.health > 0) return
-  player.down = 0
-  player.grounded = true
-  player.vx = player.vz = 0
-}
-
-/** the player starts again at the forest, whole, and so do the creatures */
-function rise() {
-  Object.assign(player, world.start, { vx: 0, vz: 0, stride: 0, grounded: true, vy: 0, dip: 0, health: MAX_HEALTH, calm: 0, down: -1 })
-  mobs.reset()
-}
-
-function step(dt: number) {
-  player.blow *= Math.exp(-dt * 3.5)
-  player.dip *= Math.exp(-dt * 9)
-  turnSpeed *= Math.exp(-dt * 8)
-  if (player.down >= 0) {
-    player.down += dt
-    player.stride *= Math.exp(-dt * 10)
-    if (player.down > DOWN_SECONDS) rise()
-    return
-  }
-  player.calm += dt
-  if (player.health < MAX_HEALTH && player.calm > HEAL_AFTER_SECONDS) {
-    player.health++
-    player.calm -= HEAL_SECONDS
-    audio.play({ sound: 'heal' })
-  }
-
-  const input = moveInput()
-  const speed = keys.has('ShiftLeft') || keys.has('ShiftRight') ? RUN_SPEED : WALK_SPEED
-  const sin = Math.sin(player.yaw)
-  const cos = Math.cos(player.yaw)
-  const targetX = (input.x * cos - input.y * sin) * speed
-  const targetZ = (-input.x * sin - input.y * cos) * speed
-  const ease = 1 - Math.exp(-dt * 10)
-  player.vx += (targetX - player.vx) * ease
-  player.vz += (targetZ - player.vz) * ease
-
-  // pushed out of the creatures, then out of the things that stand still: those have the last word
-  const clear = pushOut({ x: player.x + player.vx * dt, z: player.z + player.vz * dt, radius: PLAYER_RADIUS, colliders: mobs.bodies() })
-  const next = pushOut({ ...clear, radius: PLAYER_RADIUS, colliders: world.colliders })
-  if (world.walkable(next.x, player.z)) player.x = next.x
-  if (world.walkable(player.x, next.z)) player.z = next.z
-
-  const footfall: SoundName = world.onPath(player.x, player.z) ? 'stepGravel' : 'stepGrass'
-  const ground = groundHeight(player.x, player.z)
-  if (player.grounded) {
-    player.y = ground
-    if (keys.has('Space') || jumpHeld) {
-      player.vy = JUMP_SPEED
-      player.grounded = false
-      audio.play({ sound: footfall, volume: 0.7, rate: 1.2 })
+  const pace = { frames: 0, slow: 0 }
+  /** Counts slow frames. When most of the last frames were slow, the picture is drawn with fewer pixels. */
+  function keepPace(seconds: number) {
+    pace.frames++
+    if (seconds > SLOW_FRAME_SECONDS) pace.slow++
+    if (pace.frames < PACE_FRAMES) return
+    const short = Math.min(innerWidth, innerHeight)
+    const drawn = Math.min(picture.width, picture.height)
+    if (pace.slow > PACE_FRAMES / 2 && drawn > Math.min(short * devicePixelRatio, MIN_SHORT_SIDE_PIXELS)) {
+      sharpness *= PIXEL_STEP
+      resize()
     }
-  } else {
-    player.vy -= GRAVITY * dt
-    player.y += player.vy * dt
-    if (player.y <= ground) {
-      player.grounded = true
-      player.dip = LANDING_DIP * Math.min(1, -player.vy / JUMP_SPEED)
-      audio.play({ sound: 'land', volume: Math.min(1, -player.vy / JUMP_SPEED) })
-      player.vy = 0
+    pace.frames = 0
+    pace.slow = 0
+  }
+
+  // ---------- input ----------
+
+  const keys = new Set<string>()
+  const stick = { x: 0, y: 0 }
+  const hint = document.querySelector<HTMLElement>('#hint')!
+  let turnSpeed = 0
+
+  function look({ dx, dy, speed }: { dx: number; dy: number; speed: number }) {
+    player.yaw -= dx * speed
+    player.pitch = THREE.MathUtils.clamp(player.pitch - dy * speed, -MAX_PITCH, MAX_PITCH)
+    turnSpeed -= dx * speed * 30
+  }
+
+  /** the sword is swung, if the player stands and it is not in a swing already */
+  function swing() {
+    if (player.down < 0 && hands.swing()) audio.play({ sound: 'swing' })
+  }
+
+  // a browser makes no sound before the player touches the page
+  for (const type of ['keydown', 'pointerdown', 'pointerup'] as const) addEventListener(type, () => audio.unlock())
+
+  addEventListener('keydown', (event) => {
+    keys.add(event.code)
+    if (event.code === 'KeyF' || event.code === 'KeyE') swing()
+    if (event.code === 'KeyM') audio.toggleMute()
+  })
+  addEventListener('keyup', (event) => keys.delete(event.code))
+  addEventListener('blur', () => keys.clear())
+
+  canvas.addEventListener('mousedown', () => {
+    if (document.pointerLockElement === canvas) return swing()
+    // Returns a promise only in newer browsers. A refused lock needs no handling: the next click asks again.
+    void Promise.resolve(canvas.requestPointerLock?.()).catch(() => {})
+  })
+  addEventListener('mousemove', (event) => {
+    if (document.pointerLockElement === canvas) look({ dx: event.movementX, dy: event.movementY, speed: LOOK_SPEED })
+  })
+
+  // touch: left half is a movement stick, right half drags the view, a tap swings the sword
+  // no emulated mouse events after a touch
+  canvas.addEventListener('touchstart', (event) => event.preventDefault(), { passive: false })
+  const touches = new Map<number, { startX: number; startY: number; lastX: number; lastY: number; move: boolean; travelled: number }>()
+  canvas.addEventListener('pointerdown', (event) => {
+    if (event.pointerType === 'mouse') return
+    canvas.setPointerCapture(event.pointerId)
+    touches.set(event.pointerId, { startX: event.clientX, startY: event.clientY, lastX: event.clientX, lastY: event.clientY, move: event.clientX < innerWidth / 2, travelled: 0 })
+  })
+  canvas.addEventListener('pointermove', (event) => {
+    const touch = touches.get(event.pointerId)
+    if (!touch) return
+    const dx = event.clientX - touch.lastX
+    const dy = event.clientY - touch.lastY
+    touch.lastX = event.clientX
+    touch.lastY = event.clientY
+    touch.travelled += Math.abs(dx) + Math.abs(dy)
+    if (touch.move) {
+      stick.x = THREE.MathUtils.clamp((event.clientX - touch.startX) / STICK_RADIUS, -1, 1)
+      stick.y = THREE.MathUtils.clamp((event.clientY - touch.startY) / STICK_RADIUS, -1, 1)
+    } else {
+      look({ dx, dy, speed: TOUCH_LOOK_SPEED })
     }
+  })
+  const endTouch = (event: PointerEvent) => {
+    const touch = touches.get(event.pointerId)
+    if (!touch) return
+    touches.delete(event.pointerId)
+    if (touch.move) stick.x = stick.y = 0
+    else if (touch.travelled < 8) swing()
+  }
+  canvas.addEventListener('pointerup', endTouch)
+  canvas.addEventListener('pointercancel', endTouch)
+
+  // touch: a button to jump, held like the space bar
+  const jumpButton = document.querySelector<HTMLElement>('#jump')!
+  let jumpHeld = false
+  jumpButton.addEventListener('pointerdown', (event) => {
+    event.preventDefault()
+    jumpHeld = true
+  })
+  for (const type of ['pointerup', 'pointercancel', 'pointerleave'] as const) jumpButton.addEventListener(type, () => (jumpHeld = false))
+
+  // ---------- simulation ----------
+
+  function moveInput() {
+    const x = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0) + stick.x
+    const y = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0) - stick.y
+    const length = Math.hypot(x, y)
+    return length > 1 ? { x: x / length, y: y / length } : { x, y }
   }
 
-  // the feet make no steps in the air
-  const moving = player.grounded ? Math.hypot(player.vx, player.vz) : 0
-  player.stride += (Math.min(moving / WALK_SPEED, 1.4) - player.stride) * ease
-  // a foot comes down at every half turn of the walk cycle, louder at a run
-  const strides = Math.floor(player.bob / Math.PI)
-  player.bob += WALK_CADENCE * Math.pow(moving / WALK_SPEED, CADENCE_POWER) * dt
-  if (Math.floor(player.bob / Math.PI) !== strides) audio.play({ sound: footfall, volume: THREE.MathUtils.clamp(moving / RUN_SPEED, 0.5, 1) })
-  if (moving > 0.5 && hint.style.opacity !== '0') hint.style.opacity = '0'
-}
+  /** height of the feet above the ground */
+  const airOf = () => (player.grounded ? 0 : Math.max(0, player.y - groundHeight(player.x, player.z)))
 
-function render(time: number) {
-  shared.uTime.value = time
-  const lift = Math.abs(Math.cos(player.bob)) * 0.06 * player.stride
-  // struck down, the eye sinks to the ground and tips over
-  const fallen = player.down < 0 ? 0 : THREE.MathUtils.smoothstep(player.down, 0, 0.7)
-  const eye = THREE.MathUtils.lerp(EYE_HEIGHT, DOWN_EYE_HEIGHT, fallen)
-  camera.position.set(player.x, groundHeight(player.x, player.z) + airOf() + eye - lift - player.dip, player.z)
-  camera.rotation.set(player.pitch + player.blow * 0.04, player.yaw, Math.sin(player.bob) * 0.006 * player.stride + player.blow * 0.05 + fallen * 0.6)
-  finish.material.uniforms.uHurt.value = player.blow
-  finish.material.uniforms.uDark.value = dark
-  // the sky is painted on a far sphere that travels with the eye
-  world.sky.position.copy(camera.position)
-  // and turns with the wind: the clouds drift from left to right
-  world.sky.rotation.y = -time * SKY_TURN
-  renderer.setRenderTarget(picture)
-  renderer.clear()
-  renderer.render(world.scene, camera)
-  renderer.setRenderTarget(null)
-  renderer.clear()
-  renderer.render(finish, flat)
-  if (player.down < 0) renderer.render(hands.scene, hands.camera)
-}
+  /** what the creatures know of the player */
+  const prey = () => ({ x: player.x, z: player.z, air: airOf(), alive: player.down < 0 })
 
-// how dark the picture is, 0..1: it goes dark when the player is struck down and clears when the player rises
-let dark = 0
-
-const handsUpdate = (dt: number, time: number) =>
-  hands.update({ dt, time, bob: player.bob, stride: player.stride, turn: turnSpeed, rise: player.grounded ? 0 : player.vy, health: player.health })
-
-function advance(dt: number, time: number) {
-  step(dt)
-  audio.update({ x: player.x, z: player.z, yaw: player.yaw, gust: gustAt({ x: player.x, z: player.z, time }) })
-  const { damage, events } = mobs.update({ dt, time, prey: prey() })
-  if (damage > 0 && player.down < 0 && player.calm > GRACE_SECONDS) hurt(damage)
-  const { struck } = handsUpdate(dt, time)
-  if (struck && player.down < 0) {
-    const cries = mobs.strike({ x: player.x, z: player.z, yaw: player.yaw, ...SWORD })
-    if (cries.some((cry) => cry.type === 'hurt' || cry.type === 'death')) audio.play({ sound: 'hit' })
-    events.push(...cries)
+  function hurt(damage: number) {
+    player.health = Math.max(0, player.health - damage)
+    player.calm = 0
+    player.blow = 1
+    audio.play({ sound: player.health > 0 ? 'hurt' : 'down' })
+    if (player.health > 0) return
+    player.down = 0
+    player.grounded = true
+    player.vx = player.vz = 0
   }
-  for (const { type, x, z, voice } of events) {
-    audio.play({ sound: MOB_SOUNDS[type], rate: voice, at: { x, z }, delay: type === 'alert' ? Math.random() * ALERT_STAGGER_SECONDS : 0 })
+
+  /** the player starts again at the forest, whole, and so do the creatures */
+  function rise() {
+    Object.assign(player, world.start, { vx: 0, vz: 0, stride: 0, grounded: true, vy: 0, dip: 0, health: MAX_HEALTH, calm: 0, down: -1 })
+    mobs.reset()
   }
-  const darkest = player.down < 0 ? 0 : THREE.MathUtils.smoothstep(player.down, 0.6, 2)
-  dark += (darkest - dark) * (1 - Math.exp(-dt * 6))
-  render(time)
-}
 
-// Debug hook for screenshots and frame-by-frame capture. While `manual` is on, only `tick` moves time.
-const debug = {
-  player,
-  stick,
-  counts: world.counts,
-  scene: world.scene,
-  mobs,
-  hands,
-  audio,
-  finish: finish.material.uniforms,
-  manual: false,
-  time: 3,
-  /** place the player, draw one frame, return it as a PNG data URL */
-  snap(pose: Partial<typeof player> = {}) {
-    Object.assign(player, pose)
-    mobs.update({ dt: 0, time: debug.time, prey: prey() })
-    handsUpdate(0, debug.time)
-    render(debug.time)
-    return canvas.toDataURL('image/png')
-  },
-  /** advance the game by dt seconds and return the frame */
-  tick(dt: number) {
-    debug.time += dt
-    advance(dt, debug.time)
-    return canvas.toDataURL('image/png')
-  },
-}
-Object.assign(window, { game: debug })
+  function step(dt: number) {
+    player.blow *= Math.exp(-dt * 3.5)
+    player.dip *= Math.exp(-dt * 9)
+    turnSpeed *= Math.exp(-dt * 8)
+    if (player.down >= 0) {
+      player.down += dt
+      player.stride *= Math.exp(-dt * 10)
+      if (player.down > DOWN_SECONDS) rise()
+      return
+    }
+    player.calm += dt
+    if (player.health < MAX_HEALTH && player.calm > HEAL_AFTER_SECONDS) {
+      player.health++
+      player.calm -= HEAL_SECONDS
+      audio.play({ sound: 'heal' })
+    }
 
-let last = performance.now()
-function frame(now: number) {
-  // the first rAF timestamp can be older than the page clock
-  const seconds = (now - last) / 1000
-  const dt = THREE.MathUtils.clamp(seconds, 0, MAX_FRAME_SECONDS)
-  last = now
-  if (!debug.manual) {
-    keepPace(seconds)
-    advance(dt, now / 1000)
+    const input = moveInput()
+    const speed = keys.has('ShiftLeft') || keys.has('ShiftRight') ? RUN_SPEED : WALK_SPEED
+    const sin = Math.sin(player.yaw)
+    const cos = Math.cos(player.yaw)
+    const targetX = (input.x * cos - input.y * sin) * speed
+    const targetZ = (-input.x * sin - input.y * cos) * speed
+    const ease = 1 - Math.exp(-dt * 10)
+    player.vx += (targetX - player.vx) * ease
+    player.vz += (targetZ - player.vz) * ease
+
+    // pushed out of the creatures, then out of the things that stand still: those have the last word
+    const clear = pushOut({ x: player.x + player.vx * dt, z: player.z + player.vz * dt, radius: PLAYER_RADIUS, colliders: mobs.bodies() })
+    const next = pushOut({ ...clear, radius: PLAYER_RADIUS, colliders: world.colliders })
+    if (world.walkable(next.x, player.z)) player.x = next.x
+    if (world.walkable(player.x, next.z)) player.z = next.z
+
+    const footfall: SoundName = world.onPath(player.x, player.z) ? 'stepGravel' : 'stepGrass'
+    const ground = groundHeight(player.x, player.z)
+    if (player.grounded) {
+      player.y = ground
+      if (keys.has('Space') || jumpHeld) {
+        player.vy = JUMP_SPEED
+        player.grounded = false
+        audio.play({ sound: footfall, volume: 0.7, rate: 1.2 })
+      }
+    } else {
+      player.vy -= GRAVITY * dt
+      player.y += player.vy * dt
+      if (player.y <= ground) {
+        player.grounded = true
+        player.dip = LANDING_DIP * Math.min(1, -player.vy / JUMP_SPEED)
+        audio.play({ sound: 'land', volume: Math.min(1, -player.vy / JUMP_SPEED) })
+        player.vy = 0
+      }
+    }
+
+    // the feet make no steps in the air
+    const moving = player.grounded ? Math.hypot(player.vx, player.vz) : 0
+    player.stride += (Math.min(moving / WALK_SPEED, 1.4) - player.stride) * ease
+    // a foot comes down at every half turn of the walk cycle, louder at a run
+    const strides = Math.floor(player.bob / Math.PI)
+    player.bob += WALK_CADENCE * Math.pow(moving / WALK_SPEED, CADENCE_POWER) * dt
+    if (Math.floor(player.bob / Math.PI) !== strides) audio.play({ sound: footfall, volume: THREE.MathUtils.clamp(moving / RUN_SPEED, 0.5, 1) })
+    if (moving > 0.5 && hint.style.opacity !== '0') hint.style.opacity = '0'
+  }
+
+  function render(time: number) {
+    shared.uTime.value = time
+    const lift = Math.abs(Math.cos(player.bob)) * 0.06 * player.stride
+    // struck down, the eye sinks to the ground and tips over
+    const fallen = player.down < 0 ? 0 : THREE.MathUtils.smoothstep(player.down, 0, 0.7)
+    const eye = THREE.MathUtils.lerp(EYE_HEIGHT, DOWN_EYE_HEIGHT, fallen)
+    camera.position.set(player.x, groundHeight(player.x, player.z) + airOf() + eye - lift - player.dip, player.z)
+    camera.rotation.set(player.pitch + player.blow * 0.04, player.yaw, Math.sin(player.bob) * 0.006 * player.stride + player.blow * 0.05 + fallen * 0.6)
+    finish.material.uniforms.uHurt.value = player.blow
+    finish.material.uniforms.uDark.value = dark
+    // the sky is painted on a far sphere that travels with the eye
+    world.sky.position.copy(camera.position)
+    // and turns with the wind: the clouds drift from left to right
+    world.sky.rotation.y = -time * SKY_TURN
+    renderer.setRenderTarget(picture)
+    renderer.clear()
+    renderer.render(world.scene, camera)
+    renderer.setRenderTarget(null)
+    renderer.clear()
+    renderer.render(finish, flat)
+    if (player.down < 0) renderer.render(hands.scene, hands.camera)
+  }
+
+  // how dark the picture is, 0..1: it goes dark when the player is struck down and clears when the player rises
+  let dark = 0
+
+  const handsUpdate = (dt: number, time: number) =>
+    hands.update({ dt, time, bob: player.bob, stride: player.stride, turn: turnSpeed, rise: player.grounded ? 0 : player.vy, health: player.health })
+
+  function advance(dt: number, time: number) {
+    step(dt)
+    audio.update({ x: player.x, z: player.z, yaw: player.yaw, gust: gustAt({ x: player.x, z: player.z, time }) })
+    const { damage, events } = mobs.update({ dt, time, prey: prey() })
+    if (damage > 0 && player.down < 0 && player.calm > GRACE_SECONDS) hurt(damage)
+    const { struck } = handsUpdate(dt, time)
+    if (struck && player.down < 0) {
+      const cries = mobs.strike({ x: player.x, z: player.z, yaw: player.yaw, ...SWORD })
+      if (cries.some((cry) => cry.type === 'hurt' || cry.type === 'death')) audio.play({ sound: 'hit' })
+      events.push(...cries)
+    }
+    for (const { type, x, z, voice } of events) {
+      audio.play({ sound: MOB_SOUNDS[type], rate: voice, at: { x, z }, delay: type === 'alert' ? Math.random() * ALERT_STAGGER_SECONDS : 0 })
+    }
+    const darkest = player.down < 0 ? 0 : THREE.MathUtils.smoothstep(player.down, 0.6, 2)
+    dark += (darkest - dark) * (1 - Math.exp(-dt * 6))
+    render(time)
+  }
+
+  // Debug hook for screenshots and frame-by-frame capture. While `manual` is on, only `tick` moves time.
+  const debug = {
+    player,
+    stick,
+    counts: world.counts,
+    scene: world.scene,
+    mobs,
+    hands,
+    audio,
+    finish: finish.material.uniforms,
+    manual: false,
+    time: 3,
+    /** place the player, draw one frame, return it as a PNG data URL */
+    snap(pose: Partial<typeof player> = {}) {
+      Object.assign(player, pose)
+      mobs.update({ dt: 0, time: debug.time, prey: prey() })
+      handsUpdate(0, debug.time)
+      render(debug.time)
+      return canvas.toDataURL('image/png')
+    },
+    /** advance the game by dt seconds and return the frame */
+    tick(dt: number) {
+      debug.time += dt
+      advance(dt, debug.time)
+      return canvas.toDataURL('image/png')
+    },
+  }
+  Object.assign(window, { game: debug })
+
+  // Pre-compile shaders and silently render two warmup frames behind the curtain so the reveal never stutters.
+  setProgress(0.97, 'warming shaders')
+  await yieldTick()
+  renderer.compile(world.scene, camera)
+  renderer.compile(hands.scene, hands.camera)
+  handsUpdate(0, 0)
+  render(0)
+  await nextFrame()
+  render(0.016)
+  await nextFrame()
+
+  setProgress(1, 'entering the valley')
+  canvas.classList.add('ready')
+  hint.classList.add('ready')
+  jumpButton.classList.add('ready')
+  if (bootEl) {
+    bootEl.classList.add('done')
+    bootEl.addEventListener('transitionend', () => bootEl.remove(), { once: true })
+  }
+
+  let last = performance.now()
+  function frame(now: number) {
+    // the first rAF timestamp can be older than the page clock
+    const seconds = (now - last) / 1000
+    const dt = THREE.MathUtils.clamp(seconds, 0, MAX_FRAME_SECONDS)
+    last = now
+    if (!debug.manual) {
+      keepPace(seconds)
+      advance(dt, now / 1000)
+    }
+    requestAnimationFrame(frame)
   }
   requestAnimationFrame(frame)
 }
-requestAnimationFrame(frame)
+
+void boot()
