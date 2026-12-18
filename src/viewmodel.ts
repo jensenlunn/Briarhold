@@ -1,24 +1,22 @@
 // First-person hands as pixel sprites, drawn over the world like Doom weapons.
-// The sprites are cut from the reference painting (scripts/cut-sprite.ts). The scene is measured in pixels of the
-// reference frame, 270 on the short side of the screen, and each sprite pixel is one of them.
+// The scene is measured in virtual sprite pixels, 270 on the short side of the screen, and each sprite pixel is one of them.
 // Each sprite has a margin of extra arm past the screen edge, so it can bob and swing without showing a cut.
 import * as THREE from 'three'
 import { hex, shared } from './paint.ts'
 
-/** render size of the reference frame the sprites were cut from */
+/** base sprite-pixel dimensions used to proportion the first-person hands */
 const REFERENCE = { width: 270, height: 405 }
 // On a wide screen the hands stay this far apart at most, in sprite pixels: about 1.1 times the screen's height.
 const HANDS_MAX_SPAN = 445
 // On a low screen the sprites shrink until this many of their rows fit its height: the whole blade with room to
-// sway over it, the fist and a little forearm. A tall screen shows them 1:1, as the reference does.
+// sway over it, the fist and a little forearm. A tall screen shows them 1:1.
 const HANDS_LEAST_ROWS = 340
 // rows of screen kept free over the tip of the blade at rest: it sways up
 const TIP_ROOM = 22
 
-// The walk of the reference clip, measured by laying the sprites over each of its frames (0.87 s for two steps).
-// Both hands sway to the same side together, 22 pixels from end to end, and each dips at the ends of its
-// swing: deepest on its own side, where its foot comes down. Sprite pixels, x right and y up, as a mean and
-// two harmonics of the walk cycle: mean, cos, sin, cos of twice the phase, sin of twice the phase.
+// Two-step walk sway (0.87 s per cycle). Both hands sway together, 22 pixels from end to end, and each dips
+// deepest on its own side where its foot comes down. Sprite pixels, x right and y up, as a mean and two
+// harmonics of the walk cycle: mean, cos, sin, cos of twice the phase, sin of twice the phase.
 const WALK = {
   torch: { x: [-7, 10.9, 0, -0.2, 0.4], y: [0.2, 2.6, 0.2, -3.2, 3.3] },
   sword: { x: [-7.3, 9.2, -3.8, 0.2, 1.2], y: [-0.3, -2.8, 2.6, -5, 2.6] },
@@ -34,7 +32,7 @@ const SPARK_COLORS = ['#eea757', '#c8743a', '#a3512c'].map(hex)
 
 // Sprite layouts in sprite pixels, y up from the bottom edge.
 const TORCH = {
-  url: '/sprites/torch.png',
+  url: `${import.meta.env.BASE_URL}sprites/torch.png`,
   size: [150, 312],
   /** extra arm left of and below the screen corner */
   margin: [45, 60],
@@ -42,7 +40,7 @@ const TORCH = {
   flame: [78, 219, 120, 308],
 }
 const SWORD = {
-  url: '/sprites/sword.png',
+  url: `${import.meta.env.BASE_URL}sprites/sword.png`,
   size: [135, 412],
   /** extra arm right of and below the screen corner */
   margin: [52, 60],
@@ -75,7 +73,7 @@ void main() {
     float tip = (px.y - uFlame.y) / (uFlame.w - uFlame.y);
     float sway = sin(uTime * 7.0 + px.y * 0.45) * 1.7 + sin(uTime * 12.3 + px.y * 0.21) * 1.1;
     float lick = sin(uTime * 9.0 + px.x * 0.9) * 2.2 + sin(uTime * 5.3 + px.x * 0.37) * 1.6;
-    px += floor(vec2(sway, lick) * tip + 0.5);
+    px = clamp(px + floor(vec2(sway, lick) * tip + 0.5), vec2(0.0), uSize - 1.0);
   }
   vec4 color = texture2D(uMap, (px + 0.5) / uSize);
   if (color.a < 0.5) discard;
@@ -84,13 +82,12 @@ void main() {
 `
 
 function sprite(layout: { url: string; size: number[]; flame?: number[] }) {
-  const map = new THREE.TextureLoader().load(layout.url)
-  map.magFilter = map.minFilter = THREE.NearestFilter
-  map.generateMipmaps = false
+  const placeholder = new THREE.DataTexture(new Uint8Array(4), 1, 1)
+  placeholder.needsUpdate = true
   const [width, height] = layout.size
   const material = new THREE.ShaderMaterial({
     uniforms: {
-      uMap: { value: map },
+      uMap: { value: placeholder },
       uSize: { value: new THREE.Vector2(width, height) },
       uFlame: { value: new THREE.Vector4(...(layout.flame ?? [0, 0, 0, 0])) },
       uTime: shared.uTime,
@@ -102,7 +99,18 @@ function sprite(layout: { url: string; size: number[]; flame?: number[] }) {
   // origin at the bottom left corner of the sprite
   const mesh = new THREE.Mesh(new THREE.PlaneGeometry(width, height).translate(width / 2, height / 2, 0), material)
   mesh.frustumCulled = false
-  return mesh
+  const ready = new THREE.TextureLoader()
+    .loadAsync(layout.url)
+    .then((map) => {
+      map.magFilter = map.minFilter = THREE.NearestFilter
+      map.generateMipmaps = false
+      material.uniforms.uMap.value = map
+      placeholder.dispose()
+    })
+    .catch((error) => {
+      console.warn('sprite not loaded:', layout.url, error)
+    })
+  return { mesh, ready }
 }
 
 interface Spark {
@@ -197,6 +205,8 @@ const HEART_INKS = {
 /** from the screen's top left corner to the first heart, and between hearts, in sprite pixels */
 const HEART_MARGIN = 6
 const HEART_GAP = 1
+/** seconds hearts remain visible after healing back to full health */
+const HEART_LINGER_SECONDS = 1.8
 
 function heartMaterial(inks: Record<string, string>) {
   const [width, height] = HEART_SIZE
@@ -219,46 +229,51 @@ function heartMaterial(inks: Record<string, string>) {
 /** hearts: how many the player has when whole */
 export function buildViewModel({ hearts: heartCount }: { hearts: number }) {
   const scene = new THREE.Scene()
-  // reference pixels, y up
+  // virtual sprite pixels, y up
   const camera = new THREE.OrthographicCamera(0, 1, 1, 0, -10, 10)
 
   const torch = new THREE.Group()
   const sparks = buildSparks()
-  torch.add(sprite(TORCH), sparks.mesh)
+  const torchSprite = sprite(TORCH)
+  torch.add(torchSprite.mesh, sparks.mesh)
 
   // the sword group sits on the wrist, so rotation swings the blade around it
   const sword = new THREE.Group()
   const swordSprite = sprite(SWORD)
-  swordSprite.position.set(-SWORD.pivot[0], -SWORD.pivot[1], 0)
-  sword.add(swordSprite)
+  swordSprite.mesh.position.set(-SWORD.pivot[0], -SWORD.pivot[1], 0)
+  sword.add(swordSprite.mesh)
   scene.add(torch, sword)
 
-  // Hearts in the top left corner. They show only while the player is hurt: the frame stays clean otherwise.
+  // Hearts in the top left corner. They show while hurt and linger briefly after healing back to full.
   const heartInks = { full: heartMaterial(HEART_INKS.full), lost: heartMaterial(HEART_INKS.lost) }
   const hearts = Array.from({ length: heartCount }, () => {
     const mesh = new THREE.Mesh(new THREE.PlaneGeometry(HEART_SIZE[0], HEART_SIZE[1]).translate(HEART_SIZE[0] / 2, HEART_SIZE[1] / 2, 0), heartInks.full)
     mesh.frustumCulled = false
+    mesh.visible = false
     scene.add(mesh)
     return mesh
   })
 
   let width = REFERENCE.width
-  let height = REFERENCE.height
   let scale = 1
   let inset = 0
   let swordDrop = 0
   let swing = -1
+  let heartLinger = 0
+  let lastHealth = heartCount
+
+  const ready = Promise.all([torchSprite.ready, swordSprite.ready]).then(() => {})
 
   return {
     scene,
     camera,
-    /** size of the screen in reference pixels */
+    ready,
+    /** size of the screen in virtual sprite pixels */
     resize(renderWidth: number, renderHeight: number) {
       camera.right = renderWidth
       camera.top = renderHeight
       camera.updateProjectionMatrix()
       width = renderWidth
-      height = renderHeight
       scale = Math.min(renderWidth / REFERENCE.width, renderHeight / HANDS_LEAST_ROWS)
       // how far each hand is moved in from its corner of the screen
       inset = Math.max(0, (renderWidth / scale - HANDS_MAX_SPAN) / 2)
@@ -270,7 +285,10 @@ export function buildViewModel({ hearts: heartCount }: { hearts: number }) {
       swordDrop = Math.max(sleeveDrop, tipDrop, 0)
       torch.scale.setScalar(scale)
       sword.scale.setScalar(scale)
-      for (const heart of hearts) heart.scale.setScalar(scale)
+      hearts.forEach((heart, i) => {
+        heart.scale.setScalar(scale)
+        heart.position.set(Math.round((HEART_MARGIN + i * (HEART_SIZE[0] + HEART_GAP)) * scale), Math.round(renderHeight - (HEART_MARGIN + HEART_SIZE[1]) * scale), 0)
+      })
     },
     /** Starts a swing of the sword. Returns false when one is under way already. */
     swing() {
@@ -293,10 +311,15 @@ export function buildViewModel({ hearts: heartCount }: { hearts: number }) {
         Math.round((-TORCH.margin[1] + swayAt(WALK.torch.y, bob) * stride + idle + hang) * scale),
         0,
       )
+
+      if (health < heartCount) heartLinger = HEART_LINGER_SECONDS
+      else if (lastHealth < heartCount) heartLinger = HEART_LINGER_SECONDS
+      else if (heartLinger > 0) heartLinger = Math.max(0, heartLinger - dt)
+      lastHealth = health
+      const showHearts = health < heartCount || heartLinger > 0
       hearts.forEach((heart, i) => {
-        heart.visible = health < heartCount
+        heart.visible = showHearts
         heart.material = i < health ? heartInks.full : heartInks.lost
-        heart.position.set(Math.round((HEART_MARGIN + i * (HEART_SIZE[0] + HEART_GAP)) * scale), Math.round(height - (HEART_MARGIN + HEART_SIZE[1]) * scale), 0)
       })
 
       const before = swing

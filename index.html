@@ -2,10 +2,23 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
-    <title>Castle Valley</title>
-    <link rel="preload" href="/sprites/torch.png" as="image" />
-    <link rel="preload" href="/sprites/sword.png" as="image" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Briarhold</title>
+    <meta name="description" content="Briarhold — an oil-painted first-person adventure through a windswept valley of goblins, trolls, and ancient stone." />
+    <meta name="theme-color" content="#0d110e" />
+    <meta property="og:title" content="Briarhold" />
+    <meta property="og:description" content="An oil-painted first-person adventure through a windswept valley of goblins, trolls, and ancient stone." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content="Briarhold" />
+    <meta name="twitter:description" content="An oil-painted first-person adventure through a windswept valley of goblins, trolls, and ancient stone." />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230d110e'/%3E%3Crect x='2' y='2' width='60' height='60' rx='12' fill='none' stroke='%23e6d5a4' stroke-opacity='.28' stroke-width='2'/%3E%3Cpath d='M39 10 L46 17 L27 36 L20 29 Z' fill='%23e6d5a4'/%3E%3Cpath d='M16 33 L31 48 L28 51 L13 36 Z' fill='%23a66a38'/%3E%3Cpath d='M14 43 L21 50 L15 54 L10 49 Z' fill='%23e6d5a4'/%3E%3Cpath d='M45 22 C49 27 52 33 48 39 C46 42 42 43 39 40 C36 37 38 31 41 28 C41 31 43 32 44 30 C46 28 45 25 45 22 Z' fill='%23eea757'/%3E%3Cpath d='M44 29 C46 32 47 35 45 38 C43 39 41 38 41 35 C41 33 43 31 44 29 Z' fill='%23fff1c2'/%3E%3C/svg%3E"
+    />
+    <link rel="preload" href="./sprites/torch.png" as="image" />
+    <link rel="preload" href="./sprites/sword.png" as="image" />
     <style>
       html,
       body {
@@ -55,20 +68,28 @@
         display: flex;
         flex-direction: column;
         align-items: center;
-        gap: 18px;
+        gap: 14px;
         padding: 24px;
-        width: min(320px, 82vw);
+        width: min(340px, 84vw);
         text-align: center;
       }
       .boot-title {
         margin: 0;
-        font-size: clamp(22px, 4vw, 30px);
+        font-size: clamp(24px, 4.4vw, 34px);
         font-weight: 500;
         letter-spacing: 0.24em;
         text-indent: 0.24em;
         text-transform: uppercase;
         color: #efe2be;
         text-shadow: 0 2px 18px rgba(0, 0, 0, 0.65);
+      }
+      .boot-subtitle {
+        margin: -6px 0 4px;
+        font: 12px/1.4 ui-serif, Georgia, 'Times New Roman', serif;
+        letter-spacing: 0.16em;
+        text-indent: 0.16em;
+        text-transform: uppercase;
+        color: rgba(230, 213, 164, 0.72);
       }
       .boot-track {
         position: relative;
@@ -103,11 +124,188 @@
           opacity: 0.95;
         }
       }
+      #reticle {
+        position: fixed;
+        left: 50%;
+        top: 50%;
+        width: 4px;
+        height: 4px;
+        border-radius: 50%;
+        background: rgba(230, 213, 164, 0.75);
+        box-shadow: 0 0 0 1px rgba(13, 17, 14, 0.6);
+        transform: translate(-50%, -50%);
+        pointer-events: none;
+        z-index: 10;
+        opacity: 0;
+        transition: opacity 0.2s, transform 0.12s ease-out, background-color 0.12s, box-shadow 0.12s;
+      }
+      #reticle.active {
+        opacity: 1;
+      }
+      #reticle.hit {
+        background: #ffd640;
+        transform: translate(-50%, -50%) scale(2.2);
+        box-shadow: 0 0 8px rgba(255, 214, 64, 0.85);
+      }
+      #mute-btn {
+        position: fixed;
+        top: calc(14px + env(safe-area-inset-top, 0px));
+        right: calc(14px + env(safe-area-inset-right, 0px));
+        z-index: 15;
+        width: 36px;
+        height: 36px;
+        padding: 0;
+        display: grid;
+        place-items: center;
+        border: 1px solid rgba(230, 213, 164, 0.42);
+        border-radius: 50%;
+        background: rgba(13, 17, 14, 0.48);
+        color: #e6d5a4;
+        cursor: pointer;
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 0.6s, background-color 0.2s, border-color 0.2s;
+      }
+      #mute-btn.ready {
+        opacity: 0.78;
+        pointer-events: auto;
+      }
+      #mute-btn:hover,
+      #mute-btn:focus-visible {
+        opacity: 1;
+        background: rgba(20, 24, 20, 0.75);
+        border-color: #e6d5a4;
+        outline: none;
+      }
+      #mute-btn svg {
+        width: 17px;
+        height: 17px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.75;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      #mute-btn .icon-off {
+        display: none;
+      }
+      #mute-btn.muted .icon-on {
+        display: none;
+      }
+      #mute-btn.muted .icon-off {
+        display: inline;
+      }
+      #pause {
+        position: fixed;
+        inset: 0;
+        z-index: 12;
+        display: grid;
+        place-items: center;
+        background: rgba(9, 12, 10, 0.56);
+        backdrop-filter: blur(2px);
+        color: #e6d5a4;
+        font-family: ui-serif, Georgia, 'Times New Roman', serif;
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 0.2s ease-out;
+      }
+      #pause.visible {
+        opacity: 1;
+        pointer-events: auto;
+        cursor: pointer;
+      }
+      .pause-card {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 12px;
+        padding: 24px 30px;
+        max-width: min(380px, 86vw);
+        text-align: center;
+        border: 1px solid rgba(230, 213, 164, 0.28);
+        background: rgba(13, 17, 14, 0.82);
+        box-shadow: 0 12px 36px rgba(0, 0, 0, 0.55);
+      }
+      .pause-title {
+        margin: 0;
+        font-size: 20px;
+        font-weight: 500;
+        letter-spacing: 0.22em;
+        text-indent: 0.22em;
+        text-transform: uppercase;
+        color: #efe2be;
+      }
+      .pause-controls {
+        margin: 0;
+        font: 12px/1.6 ui-monospace, Menlo, monospace;
+        letter-spacing: 0.06em;
+        color: rgba(230, 213, 164, 0.8);
+      }
+      .pause-resume {
+        margin: 4px 0 0;
+        font: 12px/1.4 ui-monospace, Menlo, monospace;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        color: #e6d5a4;
+      }
+      #error-overlay {
+        position: fixed;
+        inset: 0;
+        z-index: 30;
+        display: none;
+        place-items: center;
+        padding: 24px;
+        background: rgba(9, 12, 10, 0.94);
+        color: #e6d5a4;
+        font-family: ui-serif, Georgia, 'Times New Roman', serif;
+      }
+      #error-overlay.visible {
+        display: grid;
+      }
+      .error-card {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 14px;
+        padding: 26px 28px;
+        max-width: min(400px, 88vw);
+        text-align: center;
+        border: 1px solid rgba(230, 213, 164, 0.34);
+        background: #111512;
+        box-shadow: 0 14px 40px rgba(0, 0, 0, 0.65);
+      }
+      #error-title {
+        margin: 0;
+        font-size: 19px;
+        font-weight: 500;
+        letter-spacing: 0.16em;
+        text-transform: uppercase;
+        color: #efe2be;
+      }
+      #error-message {
+        margin: 0;
+        font: 13px/1.55 ui-monospace, Menlo, monospace;
+        color: rgba(230, 213, 164, 0.82);
+      }
+      #error-reload {
+        margin-top: 4px;
+        padding: 8px 18px;
+        border: 1px solid #e6d5a4;
+        background: rgba(230, 213, 164, 0.1);
+        color: #efe2be;
+        font: 12px/1 ui-monospace, Menlo, monospace;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        cursor: pointer;
+      }
+      #error-reload:hover {
+        background: rgba(230, 213, 164, 0.2);
+      }
       #hint {
         position: fixed;
         left: 0;
         right: 0;
-        bottom: 5vh;
+        bottom: calc(5vh + env(safe-area-inset-bottom, 0px));
         text-align: center;
         font: 13px/1.4 ui-monospace, Menlo, monospace;
         letter-spacing: 0.08em;
@@ -122,8 +320,8 @@
       }
       #jump {
         position: fixed;
-        right: 6vw;
-        bottom: 34vh;
+        right: calc(6vw + env(safe-area-inset-right, 0px));
+        bottom: calc(34vh + env(safe-area-inset-bottom, 0px));
         width: 58px;
         height: 58px;
         border: 2px solid #e6d5a4;
@@ -153,10 +351,27 @@
         #jump {
           display: block;
         }
+        #reticle {
+          display: none;
+        }
       }
       @media (pointer: fine) {
         .mouse {
           display: inline;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        canvas,
+        #boot,
+        #boot-bar,
+        #boot-stage,
+        #hint,
+        #jump,
+        #mute-btn,
+        #pause,
+        #reticle {
+          transition: none;
+          animation: none;
         }
       }
     </style>
@@ -164,9 +379,32 @@
   <body>
     <div id="boot" role="status" aria-live="polite">
       <div class="boot-card">
-        <h1 class="boot-title">Castle Valley</h1>
+        <h1 class="boot-title">Briarhold</h1>
+        <p class="boot-subtitle">Oil-Painted First-Person Adventure</p>
         <div class="boot-track"><div id="boot-bar"></div></div>
         <p id="boot-stage">preparing canvas&hellip;</p>
+      </div>
+    </div>
+    <div id="reticle" aria-hidden="true"></div>
+    <button id="mute-btn" type="button" aria-label="Mute audio" aria-pressed="false" title="Mute / Unmute (M)">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M11 5L6 9H3v6h3l5 4V5z" />
+        <path class="icon-on" d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13" />
+        <path class="icon-off" d="M16 9l5 6M21 9l-5 6" />
+      </svg>
+    </button>
+    <div id="pause" role="dialog" aria-modal="true" aria-label="Game paused">
+      <div class="pause-card">
+        <h2 class="pause-title">Paused</h2>
+        <p class="pause-controls">WASD walk &middot; Shift run &middot; Space jump &middot; Click swing &middot; M mute</p>
+        <p class="pause-resume">Click anywhere to resume</p>
+      </div>
+    </div>
+    <div id="error-overlay" role="alert">
+      <div class="error-card">
+        <h2 id="error-title">Unable to start Briarhold</h2>
+        <p id="error-message">WebGL2 is required to render the painted valley.</p>
+        <button id="error-reload" type="button">Reload</button>
       </div>
     </div>
     <div id="hint">
