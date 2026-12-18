@@ -685,6 +685,7 @@ export class Dabs {
 
   build(kind: DabKind) {
     const geometry = this.geometry()
+    geometry.computeBoundingSphere()
     for (const name of ['aPos', 'aData', 'aDir', 'aNormal', 'aColor']) {
       ;(geometry.attributes[name] as THREE.BufferAttribute).onUpload(releaseArray)
     }
@@ -795,6 +796,7 @@ export function buildFlyingLeaves({ count, colors, box, speed, rand }: { count: 
     color[i3 + 1] = col[1]
     color[i3 + 2] = col[2]
   }
+  geometry.computeBoundingSphere()
   geometry.setAttribute('aSeed', new THREE.InstancedBufferAttribute(seed, 4).onUpload(releaseArray))
   geometry.setAttribute('aColor', new THREE.InstancedBufferAttribute(color, 3).onUpload(releaseArray))
   geometry.instanceCount = count
@@ -881,6 +883,8 @@ export class Under {
   build(kind: UnderKind = {}) {
     const geometry = this.geometry()
     this.chunks.length = 0
+    // Precompute bounding sphere before onUpload releases CPU-side position arrays (projectObject sorts after upload).
+    geometry.computeBoundingSphere()
     ;(geometry.attributes.position as THREE.BufferAttribute).onUpload(releaseArray)
     ;(geometry.attributes.aColor as THREE.BufferAttribute).onUpload(releaseArray)
     const mesh = new THREE.Mesh(geometry, underMaterial(kind))

@@ -805,11 +805,8 @@ async function boot() {
       showError('Graphics context lost', 'WebGL was interrupted by the browser. Waiting to restore, or reload to continue.')
     })
     canvas.addEventListener('webglcontextrestored', () => {
-      contextLost = false
-      hideError()
-      resize()
-      last = performance.now()
-      rafId = requestAnimationFrame(frame)
+      // Static world buffers release CPU arrays after GPU upload and tShade is baked once, so reload cleanly.
+      location.reload()
     })
 
     rafId = requestAnimationFrame(frame)
