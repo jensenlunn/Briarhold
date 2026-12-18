@@ -169,6 +169,7 @@ export function paintSolid(
     }
   }
   canvas.under.push(position.array, color)
+  if (geometry !== source) geometry.dispose()
 }
 
 // ---------- leaves ----------
@@ -185,7 +186,12 @@ export interface CrownStyle extends Tone {
 }
 
 // the dark inside of a crown: smaller than the crown, so the leaves and the cores of the lobes hide its flat faces
-const BLOB = new THREE.IcosahedronGeometry(1, 2).attributes.position
+const BLOB = (() => {
+  const g = new THREE.IcosahedronGeometry(1, 2)
+  const pos = g.attributes.position
+  g.dispose()
+  return pos
+})()
 const BLOB_SCALE = 0.68
 
 function unit(rand: () => number): Vec3 {
@@ -266,6 +272,15 @@ export interface TrunkStyle extends Tone {
 }
 
 const TRUNK_SIDES = 10
+// Reusable unit open cylinder template (radius 1, height 1, y in [-0.5, 0.5]) so paintTrunk allocates zero geometries.
+const TRUNK_UNIT = (() => {
+  const indexed = new THREE.CylinderGeometry(1, 1, 1, TRUNK_SIDES, 1, true)
+  const nonIndexed = indexed.toNonIndexed()
+  const pos = new Float32Array(nonIndexed.attributes.position.array)
+  indexed.dispose()
+  nonIndexed.dispose()
+  return pos
+})()
 // bark is painted up to this height: above it the trunk is lost among the leaves
 const BARK_TOP = 16
 const MOSS_TOP = 2.6
@@ -275,16 +290,31 @@ export function paintTrunk(canvas: Canvas, { x, z, foot, radius, height, strokes
   const { rand } = canvas
   // it starts below the ground, so its foot never hangs over a slope
   const base = foot - 1
+  const totalHeight = height + 1
   const radiusAt = (y: number) => radius * lerp(1.15, 0.7, y / height)
-  const pole = new THREE.CylinderGeometry(radiusAt(height), radiusAt(-1), height + 1, TRUNK_SIDES, 1, true).toNonIndexed().translate(x, base + (height + 1) / 2, z)
-  const position = pole.attributes.position
-  const normal = pole.attributes.normal
-  const color = new Float32Array(position.count * 3)
-  for (let i = 0; i < position.count; i++) {
-    const at: Vec3 = [position.getX(i), position.getY(i), position.getZ(i)]
-    color.set(colorOf(style, { at, lit: lightOn(normal.getX(i), normal.getY(i), normal.getZ(i)), shift: bias }), i * 3)
+  const rTop = radiusAt(height)
+  const rBottom = radiusAt(-1)
+  const slope = (rBottom - rTop) / totalHeight
+  const invN = 1 / Math.hypot(1, slope)
+  const ny = slope * invN
+
+  const position = new Float32Array(TRUNK_UNIT.length)
+  const color = new Float32Array(TRUNK_UNIT.length)
+  for (let i3 = 0; i3 < TRUNK_UNIT.length; i3 += 3) {
+    const ux = TRUNK_UNIT[i3]
+    const uy = TRUNK_UNIT[i3 + 1]
+    const uz = TRUNK_UNIT[i3 + 2]
+    const t = uy + 0.5
+    const r = lerp(rBottom, rTop, t)
+    const px = x + ux * r
+    const py = base + t * totalHeight
+    const pz = z + uz * r
+    position[i3] = px
+    position[i3 + 1] = py
+    position[i3 + 2] = pz
+    color.set(colorOf(style, { at: [px, py, pz], lit: lightOn(ux * invN, ny, uz * invN), shift: bias }), i3)
   }
-  canvas.under.push(position.array, color)
+  canvas.under.push(position, color)
 
   const lean: Vec3 = [(rand() - 0.5) * 0.08, 1, (rand() - 0.5) * 0.08]
   const top = Math.min(height, BARK_TOP)

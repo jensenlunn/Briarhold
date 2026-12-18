@@ -153,6 +153,7 @@ function buildModel({ kind, rand }: { kind: MobKind; rand: () => number }): Reco
       solid: ({ geometry, style, bias, move = [0, 0, 0], turn = [0, 0, 0], size = [1, 1, 1] }) => {
         const matrix = new THREE.Matrix4().compose(new THREE.Vector3(...scaled(move)), new THREE.Quaternion().setFromEuler(new THREE.Euler(...turn)), new THREE.Vector3(...scaled(size)))
         paintSolid(canvas, { geometry, style, bias, matrix, lightOf: fromAbove })
+        geometry.dispose()
       },
       touch: ({ at, dir, size, color, lift, pinned }) => dabs.face({ at: scaled(at), dir, size: [size[0] * s, size[1] * s], color, marks: MARKS.pressed, normal: [0, 0, 1], lift, pinned, bend: 0 }),
     })
@@ -298,6 +299,8 @@ interface Mob {
   stance: Stance
   /** seconds in this stance */
   clock: number
+  /** whether the current swing in recover has already evaluated damage */
+  struckPlayer: boolean
   health: number
   /** where it strolls to while it roams, and the clock at which it picks the next spot */
   goal: Spot
@@ -349,6 +352,7 @@ const turnBetween = (from: number, to: number) => Math.atan2(Math.sin(to - from)
 function enter(mob: Mob, stance: Stance) {
   mob.stance = stance
   mob.clock = 0
+  if (stance === 'recover' || stance === 'windup') mob.struckPlayer = false
 }
 
 /**
@@ -396,11 +400,21 @@ function think({ mob, prey, distance, rand }: { mob: Mob; prey: Prey; distance: 
   if (mob.stance === 'windup') {
     if (mob.clock < WINDUP_SECONDS) return { heading: toPrey, ...STILL }
     enter(mob, 'recover')
-    const lands = prey.alive && distance < kind.reach + BLOW_MARGIN && prey.air < DODGE_HEIGHT
-    return { heading: mob.yaw, speed: 0, damage: lands ? kind.damage : 0, event: 'blow' as const }
+    return { heading: mob.yaw, speed: 0, damage: 0, event: 'blow' as const }
   }
 
-  if (mob.clock > (mob.stance === 'recover' ? RECOVER_SECONDS : REEL_SECONDS)) enter(mob, 'chase')
+  if (mob.stance === 'recover') {
+    let damage = 0
+    if (!mob.struckPlayer && mob.clock >= STRIKE_SECONDS * 0.75) {
+      mob.struckPlayer = true
+      const lands = prey.alive && distance < kind.reach + BLOW_MARGIN && prey.air < DODGE_HEIGHT
+      if (lands) damage = kind.damage
+    }
+    if (mob.clock > RECOVER_SECONDS) enter(mob, 'chase')
+    return { heading: mob.yaw, speed: 0, damage }
+  }
+
+  if (mob.clock > REEL_SECONDS) enter(mob, 'chase')
   return { heading: mob.yaw, ...STILL }
 }
 
@@ -485,6 +499,7 @@ export function buildMobs({ scene, colliders, walkable }: { scene: THREE.Scene; 
         yaw: rand() * Math.PI * 2,
         stance: 'roam',
         clock: 0,
+        struckPlayer: false,
         health: kind.health,
         goal: home,
         rest: 6 * rand(),
@@ -520,8 +535,12 @@ export function buildMobs({ scene, colliders, walkable }: { scene: THREE.Scene; 
     for (let i = 0; i < goblins; i++) spawn({ ...models.goblin, camp: { x, z } })
   }
 
+  // Pre-allocated collider buffer reused by bodies() to avoid per-frame allocations.
+  const bodyPool: Collider[] = Array.from({ length: mobs.length }, () => ({ x: 0, z: 0, r: 0 }))
+  const activeBodies: Collider[] = []
+
   const revive = (mob: Mob) => {
-    Object.assign(mob, mob.home, { health: mob.kind.health, goal: mob.home, rest: 0, pushX: 0, pushZ: 0, flash: 0 })
+    Object.assign(mob, mob.home, { health: mob.kind.health, goal: mob.home, rest: 0, pushX: 0, pushZ: 0, flash: 0, struckPlayer: false })
     enter(mob, 'roam')
   }
 
@@ -545,8 +564,10 @@ export function buildMobs({ scene, colliders, walkable }: { scene: THREE.Scene; 
     const d = Math.hypot(dx, dz)
     const least = mob.kind.radius + PLAYER_RADIUS
     if (d >= least || d === 0) return
-    mob.x = prey.x + (dx / d) * least
-    mob.z = prey.z + (dz / d) * least
+    const pushedX = prey.x + (dx / d) * least
+    const pushedZ = prey.z + (dz / d) * least
+    if (walkable(pushedX, mob.z)) mob.x = pushedX
+    if (walkable(mob.x, pushedZ)) mob.z = pushedZ
   }
 
   /** creatures that overlap step apart */
@@ -563,10 +584,14 @@ export function buildMobs({ scene, colliders, walkable }: { scene: THREE.Scene; 
         const overlap = a.kind.radius + b.kind.radius - d
         if (overlap <= 0 || d === 0) continue
         const half = overlap / (2 * d)
-        a.x -= dx * half
-        a.z -= dz * half
-        b.x += dx * half
-        b.z += dz * half
+        const ax = a.x - dx * half
+        const az = a.z - dz * half
+        const bx = b.x + dx * half
+        const bz = b.z + dz * half
+        if (walkable(ax, a.z)) a.x = ax
+        if (walkable(a.x, az)) a.z = az
+        if (walkable(bx, b.z)) b.x = bx
+        if (walkable(b.x, bz)) b.z = bz
       }
     }
   }
@@ -574,7 +599,20 @@ export function buildMobs({ scene, colliders, walkable }: { scene: THREE.Scene; 
   return {
     list: mobs,
     /** the living: they stand in the player's way */
-    bodies: (): Collider[] => mobs.filter((mob) => mob.stance !== 'dead').map((mob) => ({ x: mob.x, z: mob.z, r: mob.kind.radius })),
+    bodies: (): Collider[] => {
+      let count = 0
+      for (const mob of mobs) {
+        if (mob.stance === 'dead') continue
+        const body = bodyPool[count]
+        body.x = mob.x
+        body.z = mob.z
+        body.r = mob.kind.radius
+        activeBodies[count] = body
+        count++
+      }
+      activeBodies.length = count
+      return activeBodies
+    },
     /** Advances every creature by dt. Returns the hearts their blows take from the player, and what is heard. */
     update({ dt, time, prey }: { dt: number; time: number; prey: Prey }) {
       let damage = 0
