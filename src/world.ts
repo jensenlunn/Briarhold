@@ -22,17 +22,90 @@ export interface Collider {
   r: number
 }
 
+const COLLIDER_CELL = 8
+
+interface SpatialGrid {
+  cells: Map<number, number[]>
+  seen: Uint32Array
+  stamp: number
+  length: number
+}
+
+const colliderGrids = new WeakMap<Collider[], SpatialGrid>()
+const cellKey = (cx: number, cz: number) => (cx + 32768) * 65536 + (cz + 32768)
+
+function indexColliders(colliders: Collider[]): SpatialGrid {
+  const cells = new Map<number, number[]>()
+  for (let i = 0; i < colliders.length; i++) {
+    const c = colliders[i]
+    const minX = Math.floor((c.x - c.r) / COLLIDER_CELL)
+    const maxX = Math.floor((c.x + c.r) / COLLIDER_CELL)
+    const minZ = Math.floor((c.z - c.r) / COLLIDER_CELL)
+    const maxZ = Math.floor((c.z + c.r) / COLLIDER_CELL)
+    for (let cz = minZ; cz <= maxZ; cz++) {
+      for (let cx = minX; cx <= maxX; cx++) {
+        const key = cellKey(cx, cz)
+        const bucket = cells.get(key)
+        if (bucket) bucket.push(i)
+        else cells.set(key, [i])
+      }
+    }
+  }
+  const grid: SpatialGrid = { cells, seen: new Uint32Array(colliders.length), stamp: 0, length: colliders.length }
+  colliderGrids.set(colliders, grid)
+  return grid
+}
+
 /** Moves a circle out of every collider it overlaps. */
 export function pushOut({ x, z, radius, colliders }: { x: number; z: number; radius: number; colliders: Collider[] }) {
-  for (const c of colliders) {
-    const dx = x - c.x
-    const dz = z - c.z
-    const min = c.r + radius
-    const d2 = dx * dx + dz * dz
-    if (d2 >= min * min || d2 === 0) continue
-    const d = Math.sqrt(d2)
-    x = c.x + (dx / d) * min
-    z = c.z + (dz / d) * min
+  let grid = colliderGrids.get(colliders)
+  if ((!grid || grid.length !== colliders.length) && colliders.length >= 64) {
+    grid = indexColliders(colliders)
+  }
+  if (!grid || grid.length !== colliders.length) {
+    for (let i = 0; i < colliders.length; i++) {
+      const c = colliders[i]
+      const dx = x - c.x
+      const dz = z - c.z
+      const min = c.r + radius
+      const d2 = dx * dx + dz * dz
+      if (d2 >= min * min || d2 === 0) continue
+      const d = Math.sqrt(d2)
+      x = c.x + (dx / d) * min
+      z = c.z + (dz / d) * min
+    }
+    return { x, z }
+  }
+
+  if (++grid.stamp === 0xffffffff) {
+    grid.seen.fill(0)
+    grid.stamp = 1
+  }
+  const stamp = grid.stamp
+  const pad = radius + 0.5
+  const minX = Math.floor((x - pad) / COLLIDER_CELL)
+  const maxX = Math.floor((x + pad) / COLLIDER_CELL)
+  const minZ = Math.floor((z - pad) / COLLIDER_CELL)
+  const maxZ = Math.floor((z + pad) / COLLIDER_CELL)
+  for (let cz = minZ; cz <= maxZ; cz++) {
+    for (let cx = minX; cx <= maxX; cx++) {
+      const bucket = grid.cells.get(cellKey(cx, cz))
+      if (!bucket) continue
+      for (let k = 0; k < bucket.length; k++) {
+        const idx = bucket[k]
+        if (grid.seen[idx] === stamp) continue
+        grid.seen[idx] = stamp
+        const c = colliders[idx]
+        const dx = x - c.x
+        const dz = z - c.z
+        const min = c.r + radius
+        const d2 = dx * dx + dz * dz
+        if (d2 >= min * min || d2 === 0) continue
+        const d = Math.sqrt(d2)
+        x = c.x + (dx / d) * min
+        z = c.z + (dz / d) * min
+      }
+    }
   }
   return { x, z }
 }
@@ -209,7 +282,16 @@ function buildZones() {
     const k = (j * ZONE.res + i) * 4
     return [data[k] / 255, data[k + 1] / 255, data[k + 2] / 255]
   }
-  return { sample }
+  /** Extracts a compact 1-bit-per-texel path mask (128 KB) so the 4 MB RGBA ImageData can be freed after buildWorld. */
+  const extractPathMask = () => {
+    const total = ZONE.res * ZONE.res
+    const mask = new Uint8Array(total >>> 3)
+    for (let p = 0; p < total; p++) {
+      if (data[p * 4] > 102) mask[p >>> 3] |= 1 << (p & 7)
+    }
+    return mask
+  }
+  return { sample, extractPathMask }
 }
 
 const PATH_FIELD = { minX: -126, minZ: -250, cell: 2, columns: 126, rows: 176 }
@@ -630,12 +712,17 @@ function gableRoof({ w, h, d }: { w: number; h: number; d: number }) {
 
 const translation = (by: Vec3) => new THREE.Matrix4().makeTranslation(...by)
 
+function paintTempSolid(canvas: Canvas, opts: Parameters<typeof paintSolid>[1]) {
+  paintSolid(canvas, opts)
+  opts.geometry.dispose()
+}
+
 /** How near the player can come to a spot, metres. 0 where the player can walk. */
 const reachOf = (x: number, z: number) => Math.max(0, Math.abs(x) - (valleyHalfWidth(-z) * 0.95 + 4), z - 84, -238 - z)
 
 // ---------- how each kind of thing is painted ----------
 
-// How the dabs of each mesh behave. Sizes on screen are in pixels of the reference frame. The wind is strong:
+// How the dabs of each mesh behave. Sizes on screen are in reference canvas pixels. The wind is strong:
 // `gust` is how far a full gust pushes a dab, `sway` how far it flutters on its own, metres.
 // `far` holds what stands beyond the valley: it is painted in its own airy colours and takes no mist or shade.
 const KINDS: Record<'solid' | 'wood' | 'leaves' | 'blades' | 'far' | 'sky', DabKind> = {
@@ -775,7 +862,7 @@ export async function buildWorld(onProgress?: (pct: number, label: string) => vo
   // dark wall of forest behind and beside the start, so no sky shows between trunks. Mirrored: it is seen from inside
   {
     const wall = new THREE.CylinderGeometry(128, 128, 46, 72, 1, true, THREE.MathUtils.degToRad(-128), THREE.MathUtils.degToRad(256)).scale(-1, 1, 1)
-    paintSolid(canvas, { geometry: wall, style: FOREST_WALL, bias: -0.12, matrix: translation([0, 14, 18]) })
+    paintTempSolid(canvas, { geometry: wall, style: FOREST_WALL, bias: -0.12, matrix: translation([0, 14, 18]) })
   }
 
   onProgress?.(0.62, 'painting valley woods')
@@ -786,7 +873,7 @@ export async function buildWorld(onProgress?: (pct: number, label: string) => vo
     colliders.push({ x, z, r: size * 1.1 })
     paintCrown(canvas, { center: [x, groundHeight(x, z) + size * 0.5, z], radius: [size, size * 0.75, size], style, bias })
   }
-  // dark undergrowth beside the path at the start: flowering on the left, as in the reference. x, z, size, flowers
+  // dark undergrowth beside the path at the start: flowering on the left. x, z, size, flowers
   // prettier-ignore
   const heroBushes: [number, number, number, boolean][] = [
     [-2.1, 10.6, 0.9, true], [-2.9, 8.6, 1.3, true], [-3.6, 6.4, 1.6, true], [-2.6, 4.2, 1.1, true], [-5.2, 8, 1.8, true],
@@ -803,7 +890,7 @@ export async function buildWorld(onProgress?: (pct: number, label: string) => vo
     if (path > 0.05) continue
     bush({ x, z, size: range(0.6, 1.5), style: WILD_BUSH, bias: -0.18 })
   }
-  // the valley is full of round shrubs in many greens, as in the reference: they hide most of the ground
+  // the valley is full of round shrubs in many greens: they hide most of the ground
   for (let i = 0; i < 620; i++) {
     const z = range(-215, -12)
     const x = pathXAt(z) + range(-1, 1) * lerp(14, 60, smooth(-12, -120, z))
@@ -856,6 +943,7 @@ export async function buildWorld(onProgress?: (pct: number, label: string) => vo
       paintFir(canvas, { x, y: groundHeight(x, z) - 0.6, z, height, radius: scale * range(2.3, 3.2), full: reachOf(x, z) < 10, style: FIR, bias: range(-0.18, 0.18) })
       if (Math.abs(x) < 70 && z > -250) colliders.push({ x, z, r: 0.6 })
     }
+    let row = 0
     for (let z = 112; z > -240; z -= 5.2) {
       for (let x = -455; x < 455; x += 5.2) {
         const tx = x + range(-2.4, 2.4)
@@ -865,7 +953,9 @@ export async function buildWorld(onProgress?: (pct: number, label: string) => vo
         // dense on the walls, sparse singles on the valley floor, none among the big trees of the start
         if (rand() < (shade > 0.5 ? 0.82 : 0.1)) plant({ x: tx, z: tz, scale: 1 })
       }
+      if (++row % 12 === 0) await yieldFrame()
     }
+    row = 0
     for (let z = -240; z > -690; z -= 7.5) {
       for (let x = -455; x < 455; x += 7.5) {
         const tx = x + range(-3.5, 3.5)
@@ -874,8 +964,13 @@ export async function buildWorld(onProgress?: (pct: number, label: string) => vo
         if (path > 0.02 || open > 0.12) continue
         if (rand() < 0.9) plant({ x: tx, z: tz, scale: 1.45 })
       }
+      if (++row % 12 === 0) await yieldFrame()
     }
   }
+
+  // Extract compact 1-bit path mask now that all zone sampling is finished, allowing the 4 MB ImageData to be GC'd.
+  const pathMask = zones.extractPathMask()
+  const zoneScale = ZONE.res / ZONE.size
 
   onProgress?.(0.8, 'raising village & castle')
   await yieldFrame()
@@ -884,17 +979,17 @@ export async function buildWorld(onProgress?: (pct: number, label: string) => vo
   const house = ({ x, z, turn, w, d, h, roofBias = 0 }: { x: number; z: number; turn: number; w: number; d: number; h: number; roofBias?: number }) => {
     const place = new THREE.Matrix4().makeRotationY(turn).setPosition(x, groundHeight(x, z), z)
     const at = (by: Vec3) => place.clone().multiply(translation(by))
-    paintSolid(canvas, { geometry: new THREE.BoxGeometry(w, h + 3, d), style: WALL, matrix: at([0, h / 2 - 1.5, 0]) })
-    paintSolid(canvas, { geometry: gableRoof({ w: w + 1, h: w * 0.5, d: d + 1 }), style: ROOF, bias: roofBias, matrix: at([0, h, 0]) })
+    paintTempSolid(canvas, { geometry: new THREE.BoxGeometry(w, h + 3, d), style: WALL, matrix: at([0, h / 2 - 1.5, 0]) })
+    paintTempSolid(canvas, { geometry: gableRoof({ w: w + 1, h: w * 0.5, d: d + 1 }), style: ROOF, bias: roofBias, matrix: at([0, h, 0]) })
     // door and window
-    paintSolid(canvas, { geometry: new THREE.BoxGeometry(1.1, 2, 0.3), style: TIMBER, matrix: at([w * 0.15, 1, d / 2]) })
-    paintSolid(canvas, { geometry: new THREE.BoxGeometry(0.9, 0.9, 0.3), style: TIMBER, matrix: at([-w * 0.25, h * 0.55, d / 2]) })
+    paintTempSolid(canvas, { geometry: new THREE.BoxGeometry(1.1, 2, 0.3), style: TIMBER, matrix: at([w * 0.15, 1, d / 2]) })
+    paintTempSolid(canvas, { geometry: new THREE.BoxGeometry(0.9, 0.9, 0.3), style: TIMBER, matrix: at([-w * 0.25, h * 0.55, d / 2]) })
     colliders.push({ x, z, r: Math.max(w, d) * 0.6 })
   }
   const tower = ({ x, z, w, h }: { x: number; z: number; w: number; h: number }) => {
     const ground = groundHeight(x, z)
-    paintSolid(canvas, { geometry: new THREE.BoxGeometry(w, h + 2, w), style: WALL, bias: -0.08, matrix: translation([x, ground + h / 2 - 1, z]) })
-    paintSolid(canvas, { geometry: new THREE.ConeGeometry(w * 0.8, w * 0.9, 4).rotateY(Math.PI / 4), style: ROOF, bias: -0.1, matrix: translation([x, ground + h + w * 0.45, z]) })
+    paintTempSolid(canvas, { geometry: new THREE.BoxGeometry(w, h + 2, w), style: WALL, bias: -0.08, matrix: translation([x, ground + h / 2 - 1, z]) })
+    paintTempSolid(canvas, { geometry: new THREE.ConeGeometry(w * 0.8, w * 0.9, 4).rotateY(Math.PI / 4), style: ROOF, bias: -0.1, matrix: translation([x, ground + h + w * 0.45, z]) })
     colliders.push({ x, z, r: w * 0.75 })
   }
   // x, z, turn, width, depth, wall height
@@ -970,12 +1065,31 @@ export async function buildWorld(onProgress?: (pct: number, label: string) => vo
     const geometry = new THREE.BufferGeometry()
     geometry.setAttribute('position', new THREE.BufferAttribute(position, 3))
     geometry.setIndex(index)
-    paintSolid(far, { geometry, style: MOUNTAIN })
+    paintTempSolid(far, { geometry, style: MOUNTAIN })
+  }
+
+  // ----- cloud veil: laid before the castle (z = -1560 vs -900) so cloud dabs never render over castle spires/windows -----
+  {
+    const VEIL = { z: -1560, step: 16, size: 24 }
+    let col = 0
+    for (let x = -4200; x < 4200; x += VEIL.step) {
+      for (let y = -100; y < 1300; y += VEIL.step) {
+        const dx = x - EYE_START.x
+        const dz = VEIL.z - EYE_START.z
+        const az = Math.atan2(dx, -dz)
+        const el = Math.atan2(y - EYE_START.y, Math.hypot(dx, dz))
+        const { f, color } = skyAt({ az, el, chance: rand() })
+        if (f < 0.42 || el > 0.33 + (fbm(az * 9, 2) - 0.5) * 0.2) continue
+        const across = VEIL.size * range(0.9, 1.3)
+        farDabs.face({ at: [x + range(-0.5, 0.5) * VEIL.step, y + range(-0.5, 0.5) * VEIL.step, VEIL.z + range(-30, 30)], dir: [1, range(-0.25, 0.25), 0], size: [across, across * range(1.6, 2.4)], color, lift: 0 })
+      }
+      if (++col % 64 === 0) await yieldFrame()
+    }
   }
 
   // ----- castle on its crag -----
   {
-    // rock: a polar height field, longer on the right as in the reference. rr: 0 at the middle, 1 at the foot
+    // rock: a polar height field, longer on the right. rr: 0 at the middle, 1 at the foot
     const cragPoint = (angle: number, rr: number): Vec3 => {
       const reach = lerp(215, 340, Math.cos(angle) * 0.5 + 0.5) * (0.9 + 0.25 * noise(Math.cos(angle) * 2 + 9, Math.sin(angle) * 2 + 4))
       const x = Math.cos(angle) * reach * rr
@@ -1004,9 +1118,9 @@ export async function buildWorld(onProgress?: (pct: number, label: string) => vo
     const rock = new THREE.BufferGeometry()
     rock.setAttribute('position', new THREE.Float32BufferAttribute(position, 3))
     rock.setIndex(index)
-    paintSolid(far, { geometry: rock, style: CRAG_ROCK })
+    paintTempSolid(far, { geometry: rock, style: CRAG_ROCK })
 
-    // castle. Sizes read from the reference frame: 1 unit is 1.167 m, heights are from the castle's foot
+    // castle: 1 design unit is 1.167 m, heights are from the castle's foot
     const k = 1.167
     const foot = CRAG.top - 26
     // every part goes down at least this far, so it stands in the rock
@@ -1018,7 +1132,7 @@ export async function buildWorld(onProgress?: (pct: number, label: string) => vo
     /** a round shaft from y0 to y1 at x and z, r0 wide at its foot and r1 at its top */
     const column = ({ x, z, y0, y1, r0, r1, bias }: { x: number; z: number; y0: number; y1: number; r0: number; r1: number; bias: number }) => {
       const geometry = new THREE.CylinderGeometry(r1 * k, r0 * k, (y1 - y0) * k, 12, 1, false)
-      paintSolid(far, { geometry, style: CASTLE_ROUND, bias, matrix: translation([CRAG.x + x * k, foot + ((y0 + y1) / 2) * k, CRAG.z + z * k]) })
+      paintTempSolid(far, { geometry, style: CASTLE_ROUND, bias, matrix: translation([CRAG.x + x * k, foot + ((y0 + y1) / 2) * k, CRAG.z + z * k]) })
     }
     const spireTower = ({ x, z, r, y0, y1, spire, bias = 0 }: { x: number; z: number; r: number; y0: number; y1: number; spire: number; bias?: number }) => {
       const gallery = y1 + r * 0.7
@@ -1035,10 +1149,10 @@ export async function buildWorld(onProgress?: (pct: number, label: string) => vo
       const w = (x1 - x0) * k
       const cx = CRAG.x + ((x0 + x1) / 2) * k
       const bottom = Math.min(y0, buried)
-      paintSolid(far, { geometry: new THREE.BoxGeometry(w, (y1 - bottom) * k, depth * k), style: CASTLE, bias, matrix: translation([cx, foot + ((bottom + y1) / 2) * k, CRAG.z + z * k]) })
+      paintTempSolid(far, { geometry: new THREE.BoxGeometry(w, (y1 - bottom) * k, depth * k), style: CASTLE, bias, matrix: translation([cx, foot + ((bottom + y1) / 2) * k, CRAG.z + z * k]) })
       if (roof === 0) return
       const geometry = gableRoof({ w: depth * k * 1.06, h: roof * k, d: w * 1.04 }).rotateY(Math.PI / 2)
-      paintSolid(far, { geometry, style: CASTLE, bias: bias - 0.1, matrix: translation([cx, foot + y1 * k, CRAG.z + z * k]) })
+      paintTempSolid(far, { geometry, style: CASTLE, bias: bias - 0.1, matrix: translation([cx, foot + y1 * k, CRAG.z + z * k]) })
     }
     // x, z, radius, lowest window, top of the shaft, spire height, tone bias
     // prettier-ignore
@@ -1063,23 +1177,6 @@ export async function buildWorld(onProgress?: (pct: number, label: string) => vo
       if (x < CRAG.x - 20 && rand() < 0.65) continue
       const height = range(16, 30)
       paintFir(far, { x, y: y - 2, z, height, radius: height * 0.2, full: false, style: CRAG_FIR, bias: range(-0.1, 0.15) })
-    }
-  }
-
-  // ----- cloud veil: the sky's clouds repeated on a plane before the mountains. Peaks show above it and through its gaps -----
-  {
-    const VEIL = { z: -1560, step: 16, size: 24 }
-    for (let x = -4200; x < 4200; x += VEIL.step) {
-      for (let y = -100; y < 1300; y += VEIL.step) {
-        const dx = x - EYE_START.x
-        const dz = VEIL.z - EYE_START.z
-        const az = Math.atan2(dx, -dz)
-        const el = Math.atan2(y - EYE_START.y, Math.hypot(dx, dz))
-        const { f, color } = skyAt({ az, el, chance: rand() })
-        if (f < 0.42 || el > 0.33 + (fbm(az * 9, 2) - 0.5) * 0.2) continue
-        const across = VEIL.size * range(0.9, 1.3)
-        farDabs.face({ at: [x + range(-0.5, 0.5) * VEIL.step, y + range(-0.5, 0.5) * VEIL.step, VEIL.z + range(-30, 30)], dir: [1, range(-0.25, 0.25), 0], size: [across, across * range(1.6, 2.4)], color, lift: 0 })
-      }
     }
   }
 
@@ -1121,6 +1218,9 @@ export async function buildWorld(onProgress?: (pct: number, label: string) => vo
   onProgress?.(0.86, 'assembling brush meshes')
   await yieldFrame()
 
+  // Pre-build the 2D spatial hash index for static world colliders.
+  indexColliders(colliders)
+
   // the underpainting of the valley is what stands in the sun's way
   const under = canvas.under.build()
   under.layers.enable(CASTER_LAYER)
@@ -1137,7 +1237,13 @@ export async function buildWorld(onProgress?: (pct: number, label: string) => vo
     colliders,
     walkable: (x: number, z: number) => reachOf(x, z) === 0,
     /** true on the trodden earth of a path: steps sound different there */
-    onPath: (x: number, z: number) => zones.sample(x, z)[0] > 0.4,
+    onPath: (x: number, z: number) => {
+      const i = Math.floor((x - ZONE.minX) * zoneScale)
+      const j = Math.floor((z - ZONE.minZ) * zoneScale)
+      if (i < 0 || j < 0 || i >= ZONE.res || j >= ZONE.res) return false
+      const p = j * ZONE.res + i
+      return (pathMask[p >>> 3] & (1 << (p & 7))) !== 0
+    },
     start: { x: EYE_START.x, z: EYE_START.z, yaw: 0, pitch: -0.05 },
     counts: { solid: canvas.solid.count, wood: canvas.wood.count, leaves: canvas.leaves.count, blades: canvas.blades.count, far: farDabs.count },
   }
