@@ -99,8 +99,7 @@ export function hex(color: string): RGB {
   return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255]
 }
 
-// Colours measured from the reference video, dark to light, then made more saturated: the video's colours are
-// washed out. The grade in main.ts pulls them together again.
+// Palette ramps, dark to light, kept saturated before the grade in main.ts pulls them together.
 const RAMPS = {
   grass: ['#144613', '#24541d', '#395e1f', '#4d6c18', '#647310', '#797900'].map(hex),
   forestFloor: ['#000905', '#06110d', '#0d1a18', '#102c19', '#1f3a14', '#295112'].map(hex),
@@ -115,7 +114,7 @@ const RAMPS = {
   crag: ['#0c0b20', '#11102a', '#161533', '#1d1c3f', '#272654', '#363768'].map(hex),
   cragTree: ['#070711', '#090a1a', '#0c0e22', '#101329', '#131930', '#182137'].map(hex),
   mountain: ['#1b193c', '#25234f', '#2f2d5b', '#3b3964', '#4a456a', '#605573'].map(hex),
-  // Not in the video. Goblin skin is a yellower, lighter green than any leaf, so it reads against the shrubs.
+  // Goblin skin is a yellower, lighter green than any leaf, so it reads against the shrubs.
   goblin: ['#18280f', '#2d4215', '#4a641b', '#6c8726', '#93aa3a', '#b9c95b'].map(hex),
   // troll skin has the slate blue of the far crag in it
   troll: ['#12162a', '#212843', '#343e5d', '#4c597a', '#6b7a97', '#909eb4'].map(hex),
@@ -154,7 +153,7 @@ export const shared = {
   uTime: { value: 0 },
   // world size of one screen pixel at distance 1
   uPixel: { value: 0.001 },
-  // screen pixels in one pixel of the reference frame: dab sizes on screen are given in reference pixels
+  // screen pixels in one reference canvas pixel: dab sizes on screen are given in reference pixels
   uRef: { value: 4 },
   // how strongly the light rakes across the thick paint
   uImpasto: { value: 1 },
@@ -200,7 +199,7 @@ float sunAt(vec3 world) {
   // asked a little toward the sun, so a thing is not in its own shade
   vec4 t = uShadeMatrix * vec4(world + uSunDir * 0.6, 1.0);
   if (t.x <= 0.0 || t.x >= 1.0 || t.y <= 0.0 || t.y >= 1.0 || t.z >= 1.0) return 1.0;
-  return step(t.z - 0.0003, texture2D(tShade, t.xy).r);
+  return step(t.z - 0.0003, texture(tShade, t.xy).r);
 }
 vec3 lit(vec3 c, vec3 world) {
   float sun = mix(1.0 - uTakeShade, 1.0, sunAt(world));
@@ -229,7 +228,7 @@ const airUniforms = ({ shade = 1, mist = true }: Air) => ({
   uFlash: { value: new THREE.Vector4(0, 0, 0, 0) },
 })
 
-const SHADE_SIZE = 4096
+const MAX_SHADE_SIZE = 4096
 export const CASTER_LAYER = 1
 // turns clip space, -1..1, into the 0..1 of a texture and its depth
 const TO_TEXTURE = new THREE.Matrix4().set(0.5, 0, 0, 0.5, 0, 0.5, 0, 0.5, 0, 0, 0.5, 0.5, 0, 0, 0, 1)
@@ -239,20 +238,24 @@ const TO_TEXTURE = new THREE.Matrix4().set(0.5, 0, 0, 0.5, 0, 0.5, 0, 0.5, 0, 0,
  * `half` metres each way round `center`. Every dab then asks it whether its spot is in the sun.
  */
 export function bakeShade({ renderer, scene, center, half }: { renderer: THREE.WebGLRenderer; scene: THREE.Scene; center: THREE.Vector3; half: number }) {
-  const target = new THREE.WebGLRenderTarget(SHADE_SIZE, SHADE_SIZE, { depthBuffer: true, generateMipmaps: false })
-  target.depthTexture = new THREE.DepthTexture(SHADE_SIZE, SHADE_SIZE, THREE.UnsignedIntType)
+  const smallOrCoarse = typeof window !== 'undefined' && (window.matchMedia?.('(pointer: coarse)').matches || Math.min(window.innerWidth, window.innerHeight) < 768)
+  const shadeSize = Math.min(smallOrCoarse ? 2048 : MAX_SHADE_SIZE, renderer.capabilities.maxTextureSize)
+  const target = new THREE.WebGLRenderTarget(shadeSize, shadeSize, { depthBuffer: true, generateMipmaps: false })
+  target.depthTexture = new THREE.DepthTexture(shadeSize, shadeSize, THREE.UnsignedIntType)
   const back = half * 2
   const sun = new THREE.OrthographicCamera(-half, half, half, -half, 1, back * 2)
   sun.position.copy(center).addScaledVector(LIGHT_DIR, back)
   sun.lookAt(center)
   sun.updateMatrixWorld(true)
   sun.layers.set(CASTER_LAYER)
-  scene.overrideMaterial = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide })
+  const override = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide })
+  scene.overrideMaterial = override
   renderer.setRenderTarget(target)
   renderer.clear()
   renderer.render(scene, sun)
   renderer.setRenderTarget(null)
   scene.overrideMaterial = null
+  override.dispose()
   shared.tShade.value = target.depthTexture
   shared.uShadeMatrix.value.copy(TO_TEXTURE).multiply(sun.projectionMatrix).multiply(sun.matrixWorldInverse)
 }
@@ -283,11 +286,11 @@ export function gustAt({ x, z, time }: { x: number; z: number; time: number }) {
 // ---------- dabs ----------
 
 const DAB_VERTEX = /* glsl */ `
-attribute vec3 aPos;
-attribute vec4 aData;   // across, along (metres), rank, how much the wind carries it
-attribute vec4 aDir;    // the way the stroke runs. w: how far it is pulled toward the eye, in its own sizes
-attribute vec4 aNormal; // the surface it is on, or nothing. w: 1 for a lying dab
-attribute vec4 aColor;  // a: which marks of the brush sheet, and whether it is pinned by its foot
+in vec3 aPos;
+in vec4 aData;   // across, along (metres), rank, how much the wind carries it
+in vec4 aDir;    // the way the stroke runs. w: how far it is pulled toward the eye, in its own sizes
+in vec4 aNormal; // the surface it is on, or nothing. w: 1 for a lying dab
+in vec4 aColor;  // a: which marks of the brush sheet, and whether it is pinned by its foot
 uniform float uPixel;
 uniform float uRef;
 uniform float uTime;
@@ -297,11 +300,11 @@ uniform float uSalt;
 uniform float uJitter;
 uniform vec2 uMin;
 uniform vec2 uMax;
-varying vec2 vUv;
-varying vec3 vC1;
-varying vec3 vC2;
-varying vec4 vAxis;
-varying float vFine;
+out vec2 vUv;
+out vec3 vC1;
+out vec3 vC2;
+out vec4 vAxis;
+out float vFine;
 uniform vec3 uFine;
 const float TAU = 6.28318530718;
 uniform float uDepthStep;
@@ -324,7 +327,20 @@ vec3 jitter(vec3 c, vec3 r, float amount) {
 }
 
 void main() {
-  vec4 r = hash4(float(gl_InstanceID) * 1.37 + uSalt);
+  // Early near-plane and generous clip-space XY cull before expensive hash4, gustAt, sunAt, jitter, and hazed.
+  vec4 baseWorld = modelMatrix * vec4(aPos, 1.0);
+  vec4 baseVc = viewMatrix * baseWorld;
+  float baseDepth = -baseVc.z;
+  float maxWind = (uSway + uGust > 0.0 && aData.w > 0.0) ? (uGust + uSway * 1.4) * aData.w : 0.0;
+  if (baseDepth + maxWind < 0.08) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+  if (baseDepth > 0.08) {
+    vec4 baseClip = projectionMatrix * baseVc;
+    float reach = max(aData.x, aData.y) + maxWind;
+    float marginX = 1.5 * baseClip.w + reach * projectionMatrix[0][0];
+    float marginY = 1.5 * baseClip.w + reach * projectionMatrix[1][1];
+    if (abs(baseClip.x) > marginX || abs(baseClip.y) > marginY) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+  }
+
   float code = floor(aColor.a * 255.0 + 0.5);
   float foot = step(128.0, code);
   code -= foot * 128.0;
@@ -334,7 +350,9 @@ void main() {
   // (the sky turns and creatures walk: their strokes turn with them)
   vec3 dir = mat3(modelMatrix) * aDir.xyz;
   vec3 normal = mat3(modelMatrix) * aNormal.xyz;
-  vec3 pinned = aPos;
+  vec4 world = baseWorld;
+  vec4 vc = baseVc;
+  float depth = baseDepth;
   if (uSway + uGust > 0.0 && aData.w > 0.0) {
     float phase = dot(aPos, vec3(1.3, 0.7, 1.1));
     float gust = gustAt(aPos.xz);
@@ -342,12 +360,14 @@ void main() {
     vec3 flutter = vec3(sin(uTime * 2.3 + phase), 0.5 * sin(uTime * 3.1 + phase * 1.3), 0.6 * sin(uTime * 1.9 + phase * 0.7));
     vec3 wind = (vec3(uWind.x, 0.0, uWind.y) * uGust * gust + flutter * uSway * (0.4 + gust)) * aData.w;
     // a blade bends from its foot, a leaf moves whole
-    if (foot > 0.5) dir += wind * 3.0;
-    else pinned += wind;
+    if (foot > 0.5) {
+      dir += wind * 3.0;
+    } else {
+      world = modelMatrix * vec4(aPos + wind, 1.0);
+      vc = viewMatrix * world;
+      depth = -vc.z;
+    }
   }
-  vec4 world = modelMatrix * vec4(pinned, 1.0);
-  vec4 vc = viewMatrix * world;
-  float depth = -vc.z;
   if (depth < 0.08) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
   // true distance, not depth: turning the head must not change any dab
   float px = length(vc.xyz) * uPixel * uRef;
@@ -357,6 +377,10 @@ void main() {
   float cover = size.x * size.y / (aData.x * aData.y);
   float alive = 1.0 - smoothstep(0.8, 1.2, aData.z * cover) * smoothstep(1.0, 1.3, cover);
   if (alive <= 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+  // A card that faces the eye with a normal is on a solid thing: it is not painted from behind.
+  if (aNormal.w <= 0.5 && dot(normal, normal) > 0.25 && dot(normal, cameraPosition - world.xyz) < 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+
+  vec4 r = hash4(float(gl_InstanceID) * 1.37 + uSalt);
   if (uMax.x > 0.0) size = min(size, uMax * px);
   vec2 half_ = size * 0.5 * alive;
   // A stroke that is small on the canvas is one plain touch of one mixed colour, in the plain mark of the brush
@@ -382,19 +406,22 @@ void main() {
     float need = uMin.x * 0.5 * px * alive;
     if (thin < need) {
       if (la > lb) {
-        vec2 perp = vec2(-sa.y, sa.x) / max(la, 1e-6);
+        vec2 perp = la > 1e-6 ? vec2(-sa.y, sa.x) / la : vec2(0.0, 1.0);
         b.xy += perp * (dot(sb, perp) < 0.0 ? -1.0 : 1.0) * (need - thin);
       } else {
-        vec2 perp = vec2(-sb.y, sb.x) / max(lb, 1e-6);
+        vec2 perp = lb > 1e-6 ? vec2(-sb.y, sb.x) / lb : vec2(1.0, 0.0);
         a.xy += perp * (dot(sa, perp) < 0.0 ? -1.0 : 1.0) * (need - thin);
       }
+      // Recompute screen-space axes from stood-up a/b so impasto rake lighting stays aligned.
+      sa = a.xy + vc.xy * a.z / depth;
+      sb = b.xy + vc.xy * b.z / depth;
+      la = length(sa);
+      lb = length(sb);
     }
     vc.xyz += a * position.y + b * position.x;
-    along = normalize(sa + 1e-6);
-    across = normalize(sb + 1e-6);
+    along = la > 1e-6 ? sa / la : vec2(0.0, 1.0);
+    across = lb > 1e-6 ? sb / lb : vec2(1.0, 0.0);
   } else {
-    // A card that faces the eye. One with a normal is on a solid thing: it is not painted from behind.
-    if (dot(normal, normal) > 0.25 && dot(normal, cameraPosition - world.xyz) < 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
     vec3 vd = mat3(viewMatrix) * normalize(dir);
     float flatness = length(vd.xy);
     along = flatness > 1e-4 ? vd.xy / flatness : vec2(0.0, 1.0);
@@ -420,7 +447,7 @@ void main() {
   vUv = (vec2(mod(cell, ${BRUSH_COLUMNS}.0), floor(cell / ${BRUSH_COLUMNS}.0)) + q) / vec2(${BRUSH_COLUMNS}.0, ${BRUSH_ROWS}.0);
   // the dab takes sun or shade whole, so a shadow's edge is a ragged line of whole dabs
   // (asked where the dab is pinned, not where the wind has it: or it would flick between sun and shade)
-  vec3 c = flared(jitter(lit(aColor.rgb, (modelMatrix * vec4(aPos, 1.0)).xyz), r.yzw, broken));
+  vec3 c = flared(jitter(lit(aColor.rgb, baseWorld.xyz), r.yzw, broken));
   // (a plain stroke has the mean tone of one with its lighter streak)
   c *= mix(1.06, 1.0, vFine);
   vC1 = hazed(c, world.xyz);
@@ -432,31 +459,36 @@ void main() {
 const DAB_FRAGMENT = /* glsl */ `
 uniform sampler2D tBrush;
 uniform float uImpasto;
-varying vec2 vUv;
-varying vec3 vC1;
-varying vec3 vC2;
-varying vec4 vAxis;
-varying float vFine;
+in vec2 vUv;
+in vec3 vC1;
+in vec3 vC2;
+in vec4 vAxis;
+in float vFine;
+out vec4 fragColor;
 void main() {
-  vec4 t = texture2D(tBrush, vUv);
+  vec2 dUvX = dFdx(vUv);
+  vec2 dUvY = dFdy(vUv);
+  vec4 t = texture(tBrush, vUv);
   // a stroke that is small on the canvas is the plain mark: one clean shape, no bristle gaps or dry end
   float paint = mix(t.a, t.g, vFine);
   // The edge of the mark is one pixel wide on the canvas, however large the mark is drawn: the antialiasing
   // samples then cut it cleanly. An edge many pixels wide would be a band of stipple that crawls as the eye moves.
   float cover = clamp((paint - 0.46) / max(fwidth(paint), 1e-4) + 0.5, 0.0, 1.0);
   if (cover <= 0.0) discard;
-  vec2 e = vec2(1.5 / 512.0, 0.0);
-  float hu = texture2D(tBrush, vUv + e.xy).r - texture2D(tBrush, vUv - e.xy).r;
-  float hv = texture2D(tBrush, vUv + e.yx).r - texture2D(tBrush, vUv - e.yx).r;
-  // the paint stands up off the canvas and the room's light, from the upper left, rakes across it
-  vec2 g = vAxis.xy * hu + vAxis.zw * hv;
-  // No ridge at the very rim of the mark, where the paint ends: it would be a line one pixel wide that shimmers.
-  float rake = (0.5 * g.x - 0.7 * g.y) * smoothstep(0.5, 0.9, t.g);
   vec3 col = mix(vC1, vC2, smoothstep(0.52, 0.78, t.b));
-  col *= mix(1.0, mix(0.95, 1.04, t.r), vFine);
-  col *= 1.0 + rake * 1.25 * uImpasto * vFine;
-  col += vec3(1.0, 0.97, 0.9) * pow(max(rake, 0.0), 2.0) * 1.2 * uImpasto * vFine;
-  gl_FragColor = vec4(col, cover);
+  if (vFine > 0.01) {
+    vec2 e = vec2(1.5 / 1024.0, 0.0);
+    float hu = textureGrad(tBrush, vUv + e.xy, dUvX, dUvY).r - textureGrad(tBrush, vUv - e.xy, dUvX, dUvY).r;
+    float hv = textureGrad(tBrush, vUv + e.yx, dUvX, dUvY).r - textureGrad(tBrush, vUv - e.yx, dUvX, dUvY).r;
+    // the paint stands up off the canvas and the room's light, from the upper left, rakes across it
+    vec2 g = vAxis.xy * hu + vAxis.zw * hv;
+    // No ridge at the very rim of the mark, where the paint ends: it would be a line one pixel wide that shimmers.
+    float rake = (0.5 * g.x - 0.7 * g.y) * smoothstep(0.5, 0.9, t.g);
+    col *= mix(1.0, mix(0.95, 1.04, t.r), vFine);
+    col *= 1.0 + rake * 1.25 * uImpasto * vFine;
+    col += vec3(1.0, 0.97, 0.9) * pow(max(rake, 0.0), 2.0) * 1.2 * uImpasto * vFine;
+  }
+  fragColor = vec4(col, cover);
 }
 `
 
@@ -523,6 +555,11 @@ export interface DabKind extends Air {
 const INITIAL_DABS = 1 << 14
 let meshes = 0
 
+/** Releases CPU-side typed arrays on static world buffers once uploaded to the GPU. */
+function releaseArray(this: THREE.BufferAttribute) {
+  ;(this as unknown as { array: null }).array = null
+}
+
 /** Collects dabs and builds one instanced mesh from them. */
 export class Dabs {
   private pos: Float32Array
@@ -580,17 +617,17 @@ export class Dabs {
     const dy = d[1]
     const dz = d[2]
     const inv = 127 / (Math.sqrt(dx * dx + dy * dy + dz * dz) || 1)
-    this.dir[i4] = dx * inv
-    this.dir[i4 + 1] = dy * inv
-    this.dir[i4 + 2] = dz * inv
+    this.dir[i4] = Math.round(dx * inv)
+    this.dir[i4 + 1] = Math.round(dy * inv)
+    this.dir[i4 + 2] = Math.round(dz * inv)
 
     const c = dab.color
     const r = c[0]
     const g = c[1]
     const b = c[2]
-    this.color[i4] = (r < 0 ? 0 : r > 1 ? 1 : r) * 255
-    this.color[i4 + 1] = (g < 0 ? 0 : g > 1 ? 1 : g) * 255
-    this.color[i4 + 2] = (b < 0 ? 0 : b > 1 ? 1 : b) * 255
+    this.color[i4] = Math.round((r < 0 ? 0 : r > 1 ? 1 : r) * 255)
+    this.color[i4 + 1] = Math.round((g < 0 ? 0 : g > 1 ? 1 : g) * 255)
+    this.color[i4 + 2] = Math.round((b < 0 ? 0 : b > 1 ? 1 : b) * 255)
     this.color[i4 + 3] = dab.marks ?? MARKS.any
   }
 
@@ -605,12 +642,12 @@ export class Dabs {
     this.data[i4 + 2] = dab.pinned ? 0 : this.rank()
     this.data[i4 + 3] = dab.bend ?? 1
     const lift = dab.lift ?? 0.5
-    this.dir[i4 + 3] = (lift < -1 ? -1 : lift > 1 ? 1 : lift) * 127
+    this.dir[i4 + 3] = Math.round((lift < -1 ? -1 : lift > 1 ? 1 : lift) * 127)
     const n = dab.normal
     if (n) {
-      this.normal[i4] = n[0] * 127
-      this.normal[i4 + 1] = n[1] * 127
-      this.normal[i4 + 2] = n[2] * 127
+      this.normal[i4] = Math.round(n[0] * 127)
+      this.normal[i4 + 1] = Math.round(n[1] * 127)
+      this.normal[i4 + 2] = Math.round(n[2] * 127)
     }
   }
 
@@ -624,9 +661,9 @@ export class Dabs {
     this.data[i4 + 2] = this.rank()
     this.data[i4 + 3] = 0
     const n = dab.normal
-    this.normal[i4] = n[0] * 127
-    this.normal[i4 + 1] = n[1] * 127
-    this.normal[i4 + 2] = n[2] * 127
+    this.normal[i4] = Math.round(n[0] * 127)
+    this.normal[i4 + 1] = Math.round(n[1] * 127)
+    this.normal[i4 + 2] = Math.round(n[2] * 127)
     this.normal[i4 + 3] = 127
   }
 
@@ -636,17 +673,22 @@ export class Dabs {
     geometry.setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0], 3))
     geometry.setIndex([0, 1, 2, 0, 2, 3])
     const n = this.count
-    geometry.setAttribute('aPos', new THREE.InstancedBufferAttribute(this.pos.subarray(0, n * 3), 3))
-    geometry.setAttribute('aData', new THREE.InstancedBufferAttribute(this.data.subarray(0, n * 4), 4))
-    geometry.setAttribute('aDir', new THREE.InstancedBufferAttribute(this.dir.subarray(0, n * 4), 4, true))
-    geometry.setAttribute('aNormal', new THREE.InstancedBufferAttribute(this.normal.subarray(0, n * 4), 4, true))
-    geometry.setAttribute('aColor', new THREE.InstancedBufferAttribute(this.color.subarray(0, n * 4), 4, true))
+    const trim = this.pos.length > n * 3 * 1.1
+    geometry.setAttribute('aPos', new THREE.InstancedBufferAttribute(trim ? this.pos.slice(0, n * 3) : this.pos.subarray(0, n * 3), 3))
+    geometry.setAttribute('aData', new THREE.InstancedBufferAttribute(trim ? this.data.slice(0, n * 4) : this.data.subarray(0, n * 4), 4))
+    geometry.setAttribute('aDir', new THREE.InstancedBufferAttribute(trim ? this.dir.slice(0, n * 4) : this.dir.subarray(0, n * 4), 4, true))
+    geometry.setAttribute('aNormal', new THREE.InstancedBufferAttribute(trim ? this.normal.slice(0, n * 4) : this.normal.subarray(0, n * 4), 4, true))
+    geometry.setAttribute('aColor', new THREE.InstancedBufferAttribute(trim ? this.color.slice(0, n * 4) : this.color.subarray(0, n * 4), 4, true))
     geometry.instanceCount = n
     return geometry
   }
 
   build(kind: DabKind) {
-    const mesh = new THREE.Mesh(this.geometry(), dabMaterial(kind))
+    const geometry = this.geometry()
+    for (const name of ['aPos', 'aData', 'aDir', 'aNormal', 'aColor']) {
+      ;(geometry.attributes[name] as THREE.BufferAttribute).onUpload(releaseArray)
+    }
+    const mesh = new THREE.Mesh(geometry, dabMaterial(kind))
     mesh.frustumCulled = false
     return mesh
   }
@@ -654,6 +696,7 @@ export class Dabs {
 
 export function dabMaterial({ min, max = [0, 0], sway = 0, gust = 0, jitter = 0.5, layered = false, ...air }: DabKind) {
   return new THREE.ShaderMaterial({
+    glslVersion: THREE.GLSL3,
     uniforms: {
       ...shared,
       uMin: { value: new THREE.Vector2(...min) },
@@ -678,15 +721,15 @@ export function dabMaterial({ min, max = [0, 0], sway = 0, gust = 0, jitter = 0.
 // ---------- leaves in the air ----------
 
 const FLYING_VERTEX = /* glsl */ `
-attribute vec4 aSeed;  // its place in the box of air, 0..1 each way, and its own chance
-attribute vec3 aColor;
+in vec4 aSeed;  // its place in the box of air, 0..1 each way, and its own chance
+in vec3 aColor;
 uniform float uTime;
 uniform float uPixel;
 uniform float uRef;
 uniform vec3 uBox;
 uniform float uSpeed;
-varying vec2 vUv;
-varying vec3 vColor;
+out vec2 vUv;
+out vec3 vColor;
 ${AIR}
 ${WIND}
 void main() {
@@ -719,13 +762,14 @@ void main() {
 
 const FLYING_FRAGMENT = /* glsl */ `
 uniform sampler2D tBrush;
-varying vec2 vUv;
-varying vec3 vColor;
+in vec2 vUv;
+in vec3 vColor;
+out vec4 fragColor;
 void main() {
-  float paint = texture2D(tBrush, vUv).g;
+  float paint = texture(tBrush, vUv).g;
   float cover = clamp((paint - 0.46) / max(fwidth(paint), 1e-4) + 0.5, 0.0, 1.0);
   if (cover <= 0.0) discard;
-  gl_FragColor = vec4(vColor, cover);
+  fragColor = vec4(vColor, cover);
 }
 `
 
@@ -751,10 +795,11 @@ export function buildFlyingLeaves({ count, colors, box, speed, rand }: { count: 
     color[i3 + 1] = col[1]
     color[i3 + 2] = col[2]
   }
-  geometry.setAttribute('aSeed', new THREE.InstancedBufferAttribute(seed, 4))
-  geometry.setAttribute('aColor', new THREE.InstancedBufferAttribute(color, 3))
+  geometry.setAttribute('aSeed', new THREE.InstancedBufferAttribute(seed, 4).onUpload(releaseArray))
+  geometry.setAttribute('aColor', new THREE.InstancedBufferAttribute(color, 3).onUpload(releaseArray))
   geometry.instanceCount = count
   const material = new THREE.ShaderMaterial({
+    glslVersion: THREE.GLSL3,
     uniforms: { ...shared, ...airUniforms({}), uBox: { value: new THREE.Vector3(...box) }, uSpeed: { value: speed } },
     vertexShader: FLYING_VERTEX,
     fragmentShader: FLYING_FRAGMENT,
@@ -769,9 +814,9 @@ export function buildFlyingLeaves({ count, colors, box, speed, rand }: { count: 
 // ---------- underpainting ----------
 
 const UNDER_VERTEX = /* glsl */ `
-attribute vec3 aColor;
-varying vec3 vColor;
-varying vec3 vWorld;
+in vec3 aColor;
+out vec3 vColor;
+out vec3 vWorld;
 void main() {
   vColor = aColor;
   vec4 world = modelMatrix * vec4(position, 1.0);
@@ -781,10 +826,11 @@ void main() {
 `
 
 const UNDER_FRAGMENT = /* glsl */ `
-varying vec3 vColor;
-varying vec3 vWorld;
+in vec3 vColor;
+in vec3 vWorld;
+out vec4 fragColor;
 ${AIR}
-void main() { gl_FragColor = vec4(hazed(flared(lit(vColor, vWorld)), vWorld), 1.0); }
+void main() { fragColor = vec4(hazed(flared(lit(vColor, vWorld)), vWorld), 1.0); }
 `
 
 export interface UnderKind extends Air {
@@ -795,6 +841,7 @@ export interface UnderKind extends Air {
 /** flat colour per vertex, from the `aColor` attribute, in the sun's shade and the mist like the dabs over it */
 export function underMaterial({ pushBack = false, ...air }: UnderKind = {}) {
   return new THREE.ShaderMaterial({
+    glslVersion: THREE.GLSL3,
     uniforms: { ...shared, ...airUniforms(air) },
     vertexShader: UNDER_VERTEX,
     fragmentShader: UNDER_FRAGMENT,
@@ -832,7 +879,11 @@ export class Under {
   }
 
   build(kind: UnderKind = {}) {
-    const mesh = new THREE.Mesh(this.geometry(), underMaterial(kind))
+    const geometry = this.geometry()
+    this.chunks.length = 0
+    ;(geometry.attributes.position as THREE.BufferAttribute).onUpload(releaseArray)
+    ;(geometry.attributes.aColor as THREE.BufferAttribute).onUpload(releaseArray)
+    const mesh = new THREE.Mesh(geometry, underMaterial(kind))
     mesh.frustumCulled = false
     return mesh
   }
